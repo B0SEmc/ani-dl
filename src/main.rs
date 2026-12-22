@@ -4,7 +4,7 @@ use inquire::*;
 use spinners::{Spinner, Spinners};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -13,8 +13,8 @@ use threadpool::ThreadPool;
 mod config;
 mod sources;
 
-use sources::anime_sama::AnimeSama;
 use sources::Source;
+use sources::anime_sama::AnimeSama;
 
 fn to_title_case(s: &str) -> String {
     s.split_whitespace()
@@ -29,7 +29,17 @@ fn to_title_case(s: &str) -> String {
         .join(" ")
 }
 
-fn download(anime_name: &str, season: i8, episodes: &[String], selected_indices: Vec<usize>) -> anyhow::Result<()> {
+fn clear_terminal() {
+    print!("\x1B[2J\x1B[3J\x1B[H");
+    let _ = io::stdout().flush();
+}
+
+fn download(
+    anime_name: &str,
+    season: i8,
+    episodes: &[String],
+    selected_indices: Vec<usize>,
+) -> anyhow::Result<()> {
     let anime_name_title = to_title_case(anime_name);
     let season_dir = Path::new(&anime_name_title).join(format!("S{}", season));
 
@@ -40,9 +50,9 @@ fn download(anime_name: &str, season: i8, episodes: &[String], selected_indices:
     let pool = ThreadPool::new(12);
     let m = MultiProgress::new();
     let style = ProgressStyle::with_template(
-        "{spinner:.blue} [{elapsed_precise}] [{bar:40.green/white}] {percent:>3}% {msg}",
+        "{spinner:.blue} {prefix} {bar:40.green/white} {percent:>3}% | {msg}",
     )?
-    .progress_chars("=>-");
+    .progress_chars("■■■");
 
     let anime_name = anime_name_title.clone();
 
@@ -64,7 +74,7 @@ fn download(anime_name: &str, season: i8, episodes: &[String], selected_indices:
             );
             let pb = m.add(ProgressBar::new(100));
             pb.set_style(style);
-            pb.set_message(format!("| Épisode {:02}", episode_num));
+            pb.set_prefix(format!("Épisode {:02}", episode_num));
 
             let mut child = match Command::new("yt-dlp")
                 .arg("--newline")
@@ -96,29 +106,17 @@ fn download(anime_name: &str, season: i8, episodes: &[String], selected_indices:
                     }
 
                     if let Some(speed) = extract_speed(&line) {
-                        pb.set_message(format!(
-                            "| Épisode {:02} | {}",
-                            episode_num,
-                            speed.yellow()
-                        ));
+                        pb.set_message(format!("{}", speed.yellow()));
                     }
                 }
             }
 
             match child.wait() {
                 Ok(status) if status.success() => {
-                    pb.finish_with_message(format!(
-                        "| Épisode {:02} | {}",
-                        episode_num,
-                        "terminé".cyan()
-                    ));
+                    pb.finish_with_message(format!("{}", "terminé".cyan()));
                 }
                 _ => {
-                    pb.abandon_with_message(format!(
-                        "| Épisode {:02} | {}",
-                        episode_num,
-                        "échec".red()
-                    ));
+                    pb.abandon_with_message(format!("{}", "échec".red()));
                 }
             }
         });
@@ -161,10 +159,7 @@ fn open_in_browser(url: &str) {
 
 fn watch(link: &str) {
     if !can_ytdlp_handle(link) {
-        let host = link
-            .split('/')
-            .nth(2)
-            .unwrap_or("inconnu");
+        let host = link.split('/').nth(2).unwrap_or("inconnu");
         eprintln!(
             "{}",
             format!(
@@ -177,9 +172,7 @@ fn watch(link: &str) {
         return;
     }
 
-    let status = Command::new("mpv")
-        .arg(format!("ytdl://{}", link))
-        .status();
+    let status = Command::new("mpv").arg(format!("ytdl://{}", link)).status();
 
     match status {
         Ok(s) if !s.success() => {
@@ -228,9 +221,8 @@ fn main() {
 
     'main_loop: loop {
         // Step 1: Search
-        let query = match Text::new("Rechercher un anime (Échap pour quitter) :")
-            .prompt()
-        {
+        clear_terminal();
+        let query = match Text::new("Rechercher un anime (Échap pour quitter) :").prompt() {
             Ok(q) if !q.trim().is_empty() => q.trim().to_string(),
             Ok(_) => continue 'main_loop,
             Err(InquireError::OperationInterrupted | InquireError::OperationCanceled) => {
@@ -259,14 +251,14 @@ fn main() {
         };
 
         // Step 2: Select anime
-        let anime = match Select::new("Sélectionnez un anime (Échap pour retour) :", results)
-            .prompt()
-        {
-            Ok(a) => a,
-            Err(InquireError::OperationCanceled) => continue 'main_loop,
-            Err(InquireError::OperationInterrupted) => break 'main_loop,
-            Err(e) => panic!("{}", e),
-        };
+        clear_terminal();
+        let anime =
+            match Select::new("Sélectionnez un anime (Échap pour retour) :", results).prompt() {
+                Ok(a) => a,
+                Err(InquireError::OperationCanceled) => continue 'main_loop,
+                Err(InquireError::OperationInterrupted) => break 'main_loop,
+                Err(e) => panic!("{}", e),
+            };
 
         // Step 3: Get seasons
         let mut sp2 = Spinner::new(Spinners::Moon, String::from("Chargement des saisons..."));
@@ -289,6 +281,7 @@ fn main() {
         };
 
         'season_loop: loop {
+            clear_terminal();
             let season = match Select::new(
                 "Sélectionnez la saison (Échap pour retour) :",
                 seasons.clone(),
@@ -306,11 +299,8 @@ fn main() {
                 let lang = if season.langs.len() == 1 {
                     season.langs[0].clone()
                 } else {
-                    match Select::new(
-                        "Langue (Échap pour retour) :",
-                        season.langs.clone(),
-                    )
-                    .prompt()
+                    clear_terminal();
+                    match Select::new("Langue (Échap pour retour) :", season.langs.clone()).prompt()
                     {
                         Ok(l) => l,
                         Err(InquireError::OperationCanceled) => break 'lang_loop,
@@ -337,6 +327,7 @@ fn main() {
 
                 // Step 6: Download or Watch
                 'action_loop: loop {
+                    clear_terminal();
                     let action = match Select::new(
                         "Télécharger ou regarder ? (Échap pour retour)",
                         vec!["Télécharger", "Regarder"],
@@ -355,6 +346,7 @@ fn main() {
                             ep_choices.push(format!("Épisode {}", i));
                         }
 
+                        clear_terminal();
                         let selected_eps = match MultiSelect::new(
                             "Sélectionnez les épisodes (Espace pour choisir, Échap pour retour) :",
                             ep_choices,
@@ -387,6 +379,7 @@ fn main() {
                         }
 
                         loop {
+                            clear_terminal();
                             let ans = match Select::new(
                                 "Sélectionnez l'épisode à regarder (Échap pour retour) :",
                                 episode_numbers.clone(),
@@ -399,8 +392,7 @@ fn main() {
                                 Err(e) => panic!("{}", e),
                             };
 
-                            let ep_idx =
-                                ans.replace("Épisode ", "").parse::<usize>().unwrap() - 1;
+                            let ep_idx = ans.replace("Épisode ", "").parse::<usize>().unwrap() - 1;
                             watch(&episodes[ep_idx]);
                         }
                     }
