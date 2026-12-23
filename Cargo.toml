@@ -1,6 +1,6 @@
 [package]
 name = "ani-dl"
-version = "1.6.1"
+version = "2.0.0"
 edition = "2024"
 license-file = "LICENSE"
 description = "Download and watch animes in VF and VOSTFR (aka french versions)"
@@ -8,14 +8,23 @@ repository = "https://github.com/B0SEmc/ani-dl"
 readme = "README.md"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-inquire = "0.9.3"
-colored = "3.0.0"
-spinners = "4.1"
-reqwest = { version = "0.13.2", features = ["blocking", "cookies", "form", "json"] }
-threadpool = "1.8"
-indicatif = "0.18.4"
+reqwest = { version = "0.13.2", features = ["blocking", "form", "query"] }
 anyhow = "1.0.101"
+scraper = "0.22"
 regex = "1"
-scraper = "0.24"
+serde_json = "1"
+toml = "1"
+dirs = "7"
+unicode-normalization = "0.1"
+trash = "5"
+open = "5"
+serde = { version = "1", features = ["derive"] }
+ratatui = "0.30"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tempfile = "3"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+signal-hook = { version = "0.3", default-features = false }
