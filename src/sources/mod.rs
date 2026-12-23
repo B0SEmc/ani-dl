@@ -1,146 +1,89 @@
 pub mod anime_sama;
-pub mod voir_anime;
 
-use anyhow::{Result, anyhow};
-use reqwest::Url;
-use reqwest::blocking::Client;
-use std::fmt;
-use std::time::Duration;
+use anyhow::Result;
 
-pub const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0";
-
-#[derive(Debug, Clone)]
-pub struct Anime {
+/// A search result from a source catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimeResult {
     pub name: String,
-    pub url: String,
+    pub slug: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct Season {
-    pub name: String,
-    pub url: String,
-    pub default_lang: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Player {
-    pub host: String,
-    pub link: Link,
-    pub referer: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum Link {
-    EmbedUrl(String),
-    Id { id: String, token: String },
-}
-
-#[derive(Debug, Clone)]
-pub struct Episode {
+/// A season, or any other group of episodes (films, OAV...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeasonInfo {
+    /// Identifier on the source, e.g. `saison1`.
+    pub id: String,
     pub label: String,
-    pub players: Vec<Player>,
-    pub page: Option<String>,
-}
-
-impl Episode {
-    pub fn is_available(&self) -> bool {
-        self.page.is_some() || !self.players.is_empty()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct EpisodeList {
+    /// Languages announced by the anime page.
     pub langs: Vec<String>,
-    pub lang: String,
-    pub episodes: Vec<Episode>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Episode {
+    pub number: u32,
+    /// Page of the video, on its host.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LangProbe {
+    pub langs: Vec<String>,
+    /// Some languages could not be checked (the source refused to answer).
+    pub unverified: bool,
+}
+
+/// Trait that any anime source must implement.
 pub trait Source: Send + Sync {
-    fn name(&self) -> &'static str;
+    /// Search for animes by name.
+    fn search(&self, query: &str) -> Result<Vec<AnimeResult>>;
 
-    fn search(&self, query: &str) -> Result<Vec<Anime>>;
+    /// Seasons of an anime, in the order of the source.
+    fn get_seasons(&self, anime: &AnimeResult) -> Result<Vec<SeasonInfo>>;
 
-    fn seasons(&self, anime: &Anime) -> Result<Vec<Season>>;
+    /// Announced languages, plus those the page does not mention.
+    fn probe_langs(&self, anime: &AnimeResult, season: &SeasonInfo) -> Result<LangProbe>;
 
-    fn episodes(&self, season: &Season, lang: &str) -> Result<EpisodeList>;
+    /// Episodes of a season in one language.
+    fn get_episodes(
+        &self,
+        anime: &AnimeResult,
+        season_id: &str,
+        lang: &str,
+    ) -> Result<Vec<Episode>>;
 
-    fn players(&self, episode: &Episode) -> Result<Vec<Player>> {
-        Ok(episode.players.clone())
-    }
-
-    fn embed_url(&self, player: &Player) -> Result<String>;
+    /// Address to open in a browser, for an anime or a (season, language).
+    fn page(&self, anime: &AnimeResult, season: Option<(&str, &str)>) -> String;
 }
 
-impl fmt::Display for Season {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.name)
-    }
+/// Hosts that yt-dlp and mpv can read, in priority order.
+pub const SUPPORTED_HOSTS: &[&str] = &["sibnet.ru", "sendvid.com"];
+
+/// Position in `SUPPORTED_HOSTS`, `None` for other hosts.
+pub fn host_rank(url: &str) -> Option<usize> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    SUPPORTED_HOSTS.iter().position(|h| {
+        host.strip_suffix(h)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+    })
 }
 
-pub fn http_client() -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent(USER_AGENT)
-        .cookie_store(true)
-        .timeout(Duration::from_secs(20))
-        .build()?)
+pub fn is_playable(url: &str) -> bool {
+    host_rank(url).is_some()
 }
 
-pub fn find_live_domain(
-    client: &Client,
-    site: &str,
-    env_var: &str,
-    known_domains: &[&str],
-) -> Result<String> {
-    if let Ok(url) = std::env::var(env_var)
-        && !url.trim().is_empty()
-    {
-        return Ok(url.trim().trim_end_matches('/').to_string());
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for domain in known_domains {
-        if let Ok(resp) = client.get(*domain).send()
-            && resp.status().is_success()
-        {
-            return Ok(resp.url().origin().ascii_serialization());
-        }
+    #[test]
+    fn playable_hosts_are_matched_on_the_domain() {
+        assert!(is_playable("https://video.sibnet.ru/shell.php?videoid=1"));
+        assert!(is_playable("https://sendvid.com/embed/x"));
+        assert!(!is_playable("https://vidmoly.to/embed/x"));
+        assert!(!is_playable("https://evil.example/?u=sibnet.ru"));
+        assert!(!is_playable("https://notsibnet.ru/x"));
+        assert!(!is_playable("n'importe quoi"));
     }
-
-    Err(anyhow!(
-        "Impossible de joindre {site} (essayé : {}).\n\
-         Si le site a changé de domaine : {env_var}=https://nouveau-domaine ani-dl",
-        known_domains.join(", "),
-    ))
-}
-
-pub fn get_page(client: &Client, url: &str, referer: Option<&str>) -> Result<String> {
-    let mut req = client.get(url);
-    if let Some(r) = referer {
-        req = req.header("Referer", r);
-    }
-    let resp = req
-        .send()
-        .map_err(|e| anyhow!("Requête échouée : {url} ({e})"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(anyhow!("{url} a répondu {status}"));
-    }
-    Ok(resp.text()?)
-}
-
-pub fn absolute(url: &str) -> String {
-    match url.strip_prefix("//") {
-        Some(rest) => format!("https://{rest}"),
-        None => url.to_string(),
-    }
-}
-
-pub fn host_of(url: &str) -> String {
-    Url::parse(&absolute(url))
-        .ok()
-        .and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_start_matches("www.").to_string())
-        })
-        .unwrap_or_default()
 }
