@@ -51,6 +51,18 @@ pub fn date(milliseconds: i64) -> String {
     }
 }
 
+/// `11:08`
+pub fn time(milliseconds: i64) -> String {
+    let date = Local.timestamp_millis_opt(milliseconds).single();
+    date.map_or(String::new(), |date| date.format("%H:%M").to_string())
+}
+
+/// `23/12/2026`
+pub fn day(milliseconds: i64) -> String {
+    let date = Local.timestamp_millis_opt(milliseconds).single();
+    date.map_or(String::new(), |date| date.format("%d/%m/%Y").to_string())
+}
+
 fn date_from(date: DateTime<Local>, now: DateTime<Local>) -> String {
     match (now.date_naive() - date.date_naive()).num_days() {
         0 => format!("aujourd'hui {}", date.format("%H:%M")),

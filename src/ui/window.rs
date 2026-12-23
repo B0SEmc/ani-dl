@@ -1,7 +1,9 @@
 //! Windows opened over a tab.
 
 use super::theme::Theme;
-use super::{Keys, about, draw_frame, draw_keys, draw_list, panel, sheet, wrapped_height};
+use super::{
+    Keys, about, draw_frame, draw_keys, draw_list, journal, panel, picker, sheet, wrapped_height,
+};
 use crate::app::{App, Hit, Modal};
 use crate::format;
 use ratatui::Frame;
@@ -18,6 +20,7 @@ const HELP: &str = "\
 i             agrandir la fiche     ,       réglages
 Échap         revenir               q       quitter
 A             à propos              K       clé TMDB
+J             journal des messages  ← →     déplier un dossier
 Souris : clic pour choisir, second clic pour ouvrir, molette pour défiler
 
 # Fiche d'un anime
@@ -41,8 +44,16 @@ i         agrandir la fiche
 ,         réglages
 K         clé TMDB
 A         à propos
+J         journal des messages
 Échap     revenir
 q         quitter
+
+# Bibliothèque
+← →       plier, déplier
+v         vu / non vu
+D         supprimer la vidéo
+a         ajouter un dossier
+x         retirer un dossier
 
 # Fiche d'un anime
 ← →       changer de saison
@@ -57,6 +68,10 @@ s         chercher la suite
 r         réessayer
 m         corriger la fiche
 
+# Téléchargements
+p         pause / reprendre
+x         annuler
+
 # Épisodes
 ·  non vu       ▶  commencé
 ✓  vu           ■  sélectionné
@@ -69,10 +84,14 @@ const YES_NO: Keys = &[("o", "oui"), ("n", "non")];
 pub fn draw(frame: &mut Frame, app: &App, modal: &Modal, theme: &Theme) {
     match modal {
         Modal::Settings(panel) => return panel::draw(frame, app, panel, theme),
+        Modal::AddFolder(picker) => return picker::draw(frame, app, picker, theme),
         Modal::Help {
             about: true,
             scroll,
         } => return about::draw(frame, theme, *scroll),
+        Modal::Journal { selected, scroll } => {
+            return journal::draw(frame, &app.journal, *selected, *scroll, theme);
+        }
         _ => {}
     }
     let area = frame.area();
@@ -98,21 +117,6 @@ pub fn draw(frame: &mut Frame, app: &App, modal: &Modal, theme: &Theme) {
             ),
             &[("a", "ajouter un dossier"), ("⏎", "ok")],
         ),
-        Modal::AddFolder { input, error } => {
-            let error = error
-                .as_ref()
-                .map(|e| format!("\n\n✗ {e}"))
-                .unwrap_or_default();
-            (
-                "ajouter un dossier",
-                format!("{input}█{error}"),
-                &[
-                    ("⏎", "ajouter"),
-                    ("Ctrl-U", "effacer"),
-                    ("Échap", "annuler"),
-                ],
-            )
-        }
         Modal::RemoveFolder { .. } => (
             "retirer un dossier",
             String::new(),
@@ -150,10 +154,12 @@ pub fn draw(frame: &mut Frame, app: &App, modal: &Modal, theme: &Theme) {
             String::new(),
             &[("⏎", "valider"), ("↑↓", "choisir"), ("Échap", "fermer")],
         ),
-        Modal::Settings(_) | Modal::Help { .. } => return,
+        Modal::Settings(_) | Modal::AddFolder(_) | Modal::Help { .. } | Modal::Journal { .. } => {
+            return;
+        }
         Modal::Quit => {
             let mut text = String::new();
-            let running = app.queue.active() - app.queue.held();
+            let running = app.queue.going();
             if running > 0 {
                 text += &format!(
                     "{running} téléchargement(s) en cours : tu pourras les reprendre au prochain lancement.\n"
@@ -210,7 +216,7 @@ pub fn draw(frame: &mut Frame, app: &App, modal: &Modal, theme: &Theme) {
         Modal::Help { scroll, .. } => *scroll,
         // Until then, the instructions do.
         Modal::Key { input, error, .. } if input.is_empty() && error.is_none() => 0,
-        Modal::Key { .. } | Modal::AddFolder { .. } => usize::MAX,
+        Modal::Key { .. } => usize::MAX,
         _ => 0,
     };
     let scroll = theme.scrolled(wanted, lines.into(), body.height);

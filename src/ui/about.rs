@@ -54,7 +54,10 @@ fn lines(theme: &Theme) -> Vec<(Line<'static>, Option<Hit>)> {
         fact("Merci à", "ani-cli (l'idée), S3nda (le premier scraper)"),
         text(Line::default()),
         text(Line::from(theme.section(Icon::Library, "情報", "Sources"))),
-        fact("Épisodes", "anime-sama (ani-dl n'héberge aucune vidéo)"),
+        fact(
+            "Épisodes",
+            "voiranime et anime-sama (ani-dl n'héberge rien)",
+        ),
         link("Fiches", "TMDB  ", TMDB),
         link("Où regarder", "JustWatch  ", JUSTWATCH),
         text(

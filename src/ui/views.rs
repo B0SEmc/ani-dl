@@ -3,14 +3,14 @@
 use super::empty::{self, CAT, CHEST, GHOST};
 use super::theme::{Icon, Theme};
 use super::{
-    WIDE, bar, bold, draw_list, end_of, logo, message, sheet, spinner, titled, wrapped_height,
+    WIDE, bar, bold, draw_list, end_of, logo, message, sheet, spinner, titled, waiting_bar,
+    wrapped_height,
 };
-use crate::app::{App, Detail, Hit, HomeItem, Load, Resume, Row};
+use crate::app::{App, Branch, Detail, Hit, HomeItem, Kind, Load, Resume, Row};
 use crate::downloads::{Download, Status};
 use crate::format;
 use crate::library::LocalAnime;
 use crate::progress::State;
-use crate::sources::is_playable;
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -221,6 +221,51 @@ fn anime_line(app: &App, anime: &LocalAnime, theme: &Theme) -> Line<'static> {
     ])
 }
 
+/// `│ ├ - S1  3/12 vus`
+fn tree_line(app: &App, line: &Branch, theme: &Theme) -> Line<'static> {
+    let node = line.node;
+    let mut spans = vec![Span::styled(line.guide.clone(), theme.dim())];
+    if let Kind::Video(episode) = &node.kind {
+        spans.push(state_mark(app.state_in(line), theme));
+        match episode {
+            Some((number, lang)) => {
+                spans.push(Span::raw(format!("Épisode {number}")));
+                spans.push(Span::styled(format!("  {lang}"), theme.dim()));
+            }
+            None => spans.push(Span::raw(node.name.clone())),
+        }
+        return Line::from(spans);
+    }
+    let (mark, icon) = match line.open {
+        true => ("- ", Icon::Open),
+        false => ("+ ", Icon::Folder),
+    };
+    spans.push(Span::styled(mark, theme.accent()));
+    spans.push(Span::styled(theme.icon(icon), theme.second()));
+    if node.kind == Kind::Folder {
+        // The folders of the library are given in full, the others by name.
+        let name = match node.name == node.path.display().to_string() {
+            true => format::path(&node.path),
+            false => node.name.clone(),
+        };
+        let plural = if node.videos > 1 { "s" } else { "" };
+        spans.push(Span::styled(name, theme.second()));
+        let count = match node.videos {
+            0 => "  vide".into(),
+            videos => format!("  {videos} vidéo{plural}"),
+        };
+        spans.push(Span::styled(count, theme.dim()));
+        return Line::from(spans);
+    }
+    let (seen, total) = app.seen_in(line);
+    spans.push(Span::raw(node.name.clone()));
+    spans.push(Span::styled(format!("  {seen}/{total} vus"), theme.dim()));
+    if seen == total {
+        spans.push(Span::styled(" ✓", theme.good()));
+    }
+    Line::from(spans)
+}
+
 pub fn search(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let search = &app.search;
     let shown = end_of(&search.input, area.width);
@@ -232,17 +277,23 @@ pub fn search(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         let on = !theme.motion.awake || (theme.motion.time / 500).is_multiple_of(2);
         field.push(Span::styled(if on { "█" } else { " " }, theme.accent()));
     }
-    if search.loading || search.titles_loading {
+    let loading = !search.waiting.is_empty() || search.titles_loading;
+    if loading {
         field.push(Span::styled(format!(" {}", spinner(theme)), theme.second()));
     }
     let mut rest = titled(frame, area, Line::from(field));
 
     // Either side can fail while the other one answers.
-    let errors: Vec<String> = [&search.error, &search.titles_error]
-        .into_iter()
-        .flatten()
-        .map(|error| format!("✗ {error}"))
-        .collect();
+    let sites = search.errors.iter().map(|(site, error)| {
+        // The details matter less when the other site has answered.
+        let error = match search.answered {
+            true => error.lines().next().unwrap_or_default(),
+            false => error,
+        };
+        format!("✗ {} : {}", site.name(), error.trim_end_matches([' ', ':']))
+    });
+    let titles = search.titles_error.iter().map(|e| format!("✗ {e}"));
+    let errors: Vec<String> = sites.chain(titles).collect();
     if !errors.is_empty() {
         let text = format!("{}\nÉchap puis r : réessayer", errors.join("\n"));
         let text = Paragraph::new(text)
@@ -259,7 +310,6 @@ pub fn search(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         rest = bottom;
     }
     if search.lines.is_empty() {
-        let loading = search.loading || search.titles_loading;
         if loading {
             let line = Line::from("Recherche en cours…").style(theme.dim());
             return message(frame, rest, line);
@@ -292,17 +342,17 @@ pub fn search(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let line = |i: usize| {
         let found = &search.lines[i];
         let (name, origin) = match (&found.source, &found.title) {
-            (Some(anime), Some(_)) => (&anime.name, "anime-sama + TMDB"),
-            (Some(anime), None) => (&anime.name, "anime-sama"),
-            (None, Some(title)) => (&title.name, "TMDB"),
+            (Some(anime), title) => {
+                let tmdb = if title.is_some() { " + TMDB" } else { "" };
+                (&anime.name, format!("{}{tmdb}", anime.site().name()))
+            }
+            (None, Some(title)) => (&title.name, "TMDB".into()),
             (None, None) => return (Line::default(), None),
         };
         let mut line = vec![Span::raw(name.clone())];
-        if app.tmdb.enabled {
-            let year = found.title.as_ref().and_then(|t| t.year.as_deref());
-            let year = year.map(|y| format!("{y}  ")).unwrap_or_default();
-            line.push(Span::styled(format!("  {year}{origin}"), theme.dim()));
-        }
+        let year = found.title.as_ref().and_then(|t| t.year.as_deref());
+        let year = year.map(|y| format!("{y}  ")).unwrap_or_default();
+        line.push(Span::styled(format!("  {year}{origin}"), theme.dim()));
         (Line::from(line), Some(Hit::Row(i)))
     };
     let len = search.lines.len();
@@ -311,36 +361,21 @@ pub fn search(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 }
 
 pub fn library(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let files = &app.library.loose;
-    if let Some(selected) = app.loose {
-        let title = theme.section(Icon::Folder, "未整理", "Non classés");
-        let rest = titled(frame, area, Line::from(title));
-        return draw_list(frame, rest, theme, files.len(), Some(selected), |i| {
-            let name = files[i].file_name().unwrap_or_default().to_string_lossy();
-            let line = Line::from(vec![
-                state_mark(app.progress.state(&App::loose_key(&files[i])), theme),
-                Span::raw(name.into_owned()),
-            ]);
-            (line, Some(Hit::Row(i)))
-        });
-    }
-
     let mut title = theme.section(Icon::Library, "書庫", "Bibliothèque");
     if app.scanning {
         title.push(Span::styled(format!(" {}", spinner(theme)), theme.second()));
     }
     let rest = titled(frame, area, Line::from(title));
-    let animes = &app.library.animes;
+    let lines = app.tree.lines();
     let folders = || {
         let dirs = app.settings.all_dirs();
         let dirs = dirs.iter().map(|dir| format::path(dir));
         format!("Dossiers :\n{}", dirs.collect::<Vec<_>>().join("\n"))
     };
-    let len = animes.len() + usize::from(!files.is_empty());
-    if len == 0 && app.scanning {
+    if lines.is_empty() && app.scanning {
         return;
     }
-    if len == 0 {
+    if lines.is_empty() {
         let text = format!(
             "Aucune vidéo trouvée.\nTes téléchargements et tes dossiers apparaîtront ici.\n\n{}",
             folders()
@@ -364,38 +399,23 @@ pub fn library(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     }
     let wide = area.width + 2 >= WIDE;
     let (list, side) = sheet::split(rest, wide || app.tmdb.enabled);
-    let line = |i: usize| match animes.get(i) {
-        Some(anime) => (anime_line(app, anime, theme), Some(Hit::Row(i))),
-        None => {
-            let text = format!(
-                "  {}Non classés ({})",
-                theme.icon(Icon::Folder),
-                files.len()
-            );
-            (Line::from(text).style(theme.warning()), Some(Hit::Row(i)))
+    let selected = Some(app.library_selected);
+    let line = |i: usize| (tree_line(app, &lines[i], theme), Some(Hit::Row(i)));
+    let offset = draw_list(frame, list, theme, lines.len(), selected, line);
+    for (y, i) in (list.top()..list.bottom()).zip(offset..lines.len()) {
+        if !lines[i].node.is_video() {
+            let x = list.x + 2 + Span::raw(&lines[i].guide).width() as u16;
+            let mark = Rect::new(x, y, 2, 1).intersection(list);
+            theme.clickable(mark, Hit::Fold(i));
         }
-    };
-    draw_list(frame, list, theme, len, Some(app.library_selected), line);
-
-    let anime = animes.get(app.library_selected);
-    let mut text = String::new();
-    for season in anime.iter().flat_map(|anime| &anime.seasons) {
-        text += &format!("{} : {} vidéo(s)\n", season.folder, season.episodes.len());
     }
-    if !wide || app.info().is_none() {
-        if wide {
-            let name = anime.map(|anime| format!("{}\n\n", anime.name));
-            let text = format!("{}{text}\n{}", name.unwrap_or_default(), folders());
-            message(frame, side, text);
-        }
-        return sheet::draw(frame, side, app, theme, 0);
+    if wide && app.info().is_none() {
+        let path = lines.get(app.library_selected);
+        let path = path.map(|line| format::path(&line.node.path));
+        let text = format!("{}\n\n{}", path.unwrap_or_default(), folders());
+        message(frame, side, text);
     }
-    let text = Paragraph::new(text).style(theme.dim());
-    let height = wrapped_height(&text, side.width).min(side.height / 4);
-    let [top, seasons] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(side);
-    sheet::draw(frame, top, app, theme, 0);
-    frame.render_widget(text, seasons);
+    sheet::draw(frame, side, app, theme, 0);
 }
 
 fn state_mark(state: State, theme: &Theme) -> Span<'static> {
@@ -547,7 +567,13 @@ fn episode_line(row: &Row, detail: &Detail, lang: Option<&str>, theme: &Theme) -
     let mut line = vec![
         Span::styled(if marked { "■ " } else { "  " }, theme.accent()),
         state_mark(row.state, theme),
-        Span::raw(format!("Épisode {:<4}", row.number)),
+        Span::raw(match row.remote.and_then(|e| e.label.as_ref()) {
+            Some(label) if label.starts_with(|c: char| c.is_ascii_digit()) => {
+                format!("Épisode {label:<4}")
+            }
+            Some(label) => format!("{label:<12}"),
+            None => format!("Épisode {:<4}", row.number),
+        }),
     ];
     if row.state == State::Started && row.resume > 0.0 {
         line.push(Span::raw(" "));
@@ -571,7 +597,7 @@ fn episode_line(row: &Row, detail: &Detail, lang: Option<&str>, theme: &Theme) -
         ));
     }
     if let Some(episode) = row.remote
-        && !is_playable(&episode.url)
+        && !episode.video.is_playable()
     {
         let text = format!(" {}navigateur seulement (b)", theme.icon(Icon::Web));
         line.push(Span::styled(text, theme.dim()));
@@ -606,6 +632,7 @@ pub fn downloads(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let mut lines: Vec<Result<usize, [&str; 2]>> = vec![];
     for (i, download) in list.iter().enumerate() {
         let title = match download.status {
+            _ if download.is_active() && download.paused => ["停止中", "EN PAUSE"],
             Status::Running => ["進行中", "EN COURS"],
             Status::Queued => ["待機中", "EN ATTENTE"],
             _ => ["履歴", "HISTORIQUE"],
@@ -627,9 +654,14 @@ pub fn downloads(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let [top, bottom] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
     let current = lines.iter().position(|line| *line == Ok(selected));
+    // After the marks and the name, before the scroll mark.
+    let room = usize::from(area.width).saturating_sub(width + 7);
     draw_list(frame, top, theme, lines.len(), current, |i| {
         match lines[i] {
-            Ok(i) => (download_line(list[i], width, theme), Some(Hit::Row(i))),
+            Ok(i) => (
+                download_line(list[i], width, room, theme),
+                Some(Hit::Row(i)),
+            ),
             Err([japanese, title]) => {
                 let title = theme.section(Icon::Download, japanese, title);
                 (Line::from(title), None)
@@ -666,11 +698,26 @@ fn short_title(download: &Download, width: usize) -> String {
     text + &" ".repeat(padding)
 }
 
-fn download_line(download: &Download, width: usize, theme: &Theme) -> Line<'static> {
+/// `room`: columns after the name.
+fn download_line(download: &Download, width: usize, room: usize, theme: &Theme) -> Line<'static> {
     let name = short_title(download, width) + "  ";
     match &download.status {
+        Status::Queued | Status::Running if download.paused => {
+            let transfer = &download.transfer;
+            let mut line = vec![Span::raw(format!("  {name}"))];
+            // Unknown since the last launch.
+            if let Some(total) = transfer.total.filter(|total| *total > 0) {
+                let ratio = (transfer.received as f64 / total as f64).clamp(0.0, 1.0);
+                let full = (ratio * BAR_WIDTH as f64) as usize;
+                let bar = "━".repeat(full) + &"─".repeat(BAR_WIDTH - full);
+                line.push(Span::styled(bar, theme.dim()));
+                line.push(Span::raw(format!(" {:>3.0}%  ", (ratio * 100.0).floor())));
+            }
+            line.push(Span::styled("en pause", theme.warning()));
+            Line::from(line)
+        }
         Status::Queued if download.held => {
-            Line::from(format!("  {name}interrompu (r pour reprendre)"))
+            Line::from(format!("  {name}interrompu (p pour reprendre)"))
         }
         Status::Queued => Line::from(format!("  {name}")),
         Status::Running => {
@@ -683,7 +730,10 @@ fn download_line(download: &Download, width: usize, theme: &Theme) -> Line<'stat
                     format!(" {:>3.0}%", (ratio * 100.0).floor())
                 }
                 None if transfer.received > 0 => format::size(transfer.received),
-                None => "préparation…".into(),
+                None => {
+                    line.extend(waiting_bar(BAR_WIDTH, room, theme));
+                    String::new()
+                }
             };
             if let Some(speed) = transfer.speed {
                 text += &format!("  {}/s", format::size(speed.max(0.0) as u64));

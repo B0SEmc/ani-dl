@@ -7,6 +7,7 @@
 - [Usage](#usage)
 - [Settings](#settings)
 - [Descriptions, posters and trends (TMDB)](#descriptions-posters-and-trends-tmdb)
+- [How it works](#how-it-works)
 - [Configuration — mirrors](#configuration--mirrors)
 - [Versions](#versions)
 - [Disclaimer](./disclaimer.md)
@@ -60,7 +61,7 @@ ani-dl               # open the app
 ani-dl fire force    # search for an anime
 ani-dl continue      # resume the last episode you started
 ani-dl -- continue   # search for the word "continue"
-ani-dl doctor        # check mpv, yt-dlp, the source, your settings and the display
+ani-dl doctor        # check mpv, yt-dlp, the sites, your settings and the display
 ```
 
 Four tabs, reached with `1`-`4` or `Tab`: home, search, library and downloads.
@@ -75,12 +76,14 @@ again to open, wheel to scroll. Hold `Shift` (`Option` in iTerm2) to select text
 | `l` | change language |
 | `v` | seen / not seen |
 | `D` | move the video to the trash, after a confirmation |
+| `p` | in the downloads tab: pause a download, or resume it where it was |
 | `i` | read the whole description, useful in a small window |
 | `b` | open the episode, or the page the source refuses to the app, in the browser |
 | `m` | fix a wrong or missing description |
 | `,` | settings |
 | `A` | about: version, project, sources |
 | `K` | set the TMDB key |
+| `J` | journal: every message since the start, complete and with its time (`x` removes one, `X` all) |
 
 Playback resumes where you stopped. Downloads continue in the background while
 you browse; interrupted ones are offered again at the next launch.
@@ -112,6 +115,10 @@ Videos are stored as `Name/S1/Name S1E02.mp4`, with ` VF` added for that
 language. Versions before the app interface wrote to the current folder: add
 that folder with `a` in the library tab.
 
+The library shows your folders as a tree: `→` opens a folder, `←` closes it or goes
+up, `Enter` plays a video or opens the page of an anime. `a` browses the disk to add
+a folder: `Enter` goes in, then chooses it, `n` creates one, and `/` types a path.
+
 ## Descriptions, posters and trends (TMDB)
 
 Optional: without a key, everything else works the same.
@@ -132,7 +139,30 @@ Sixel, and colored blocks elsewhere. They are cached (200 MB at most).
 This product uses the TMDB API but is not endorsed or certified by TMDB.
 Streaming offers come from [JustWatch](https://www.justwatch.com).
 
+## How it works
+
+ani-dl searches [voiranime](https://voiranime.cx) and anime-sama live: there is
+no catalogue to download or keep up to date. Both are asked at the same time, and
+results appear as soon as one of them answers, voiranime first. When a site is
+down or refuses the app, the other one keeps working.
+
+- anime-sama has one page per anime, with its seasons and languages.
+- voiranime has one entry per season and per language: "(VF)" is in the name.
+  Your folders and your progress are kept separately for each site.
+
+When you play or download an episode, every player offered by the site is
+checked, and the best quality wins. The search stops at the first 1080p.
+
+The scrapers live in `src/sources/` (one file per site) and `src/hosts.rs`
+(video hosts).
+
 ## Configuration — mirrors
+
+If voiranime moves to a domain ani-dl does not know, give it the new one:
+
+```bash
+VOIRANIME_URL=https://voiranime.new-domain ani-dl
+```
 
 anime-sama changes domain from time to time (`.to`, `.xyz`, `.org`, `.fr`...).
 ani-dl looks for a live domain at the first search, so it keeps working across rotations.
@@ -167,3 +197,4 @@ To release a version:
 
 - [ani-cli](https://github.com/pystardust/ani-cli) for the inspiration and their disclaimer
 - [@S3nda](https://github.com/S3nda) for making the original scraper
+- [@Tetardtek](https://github.com/Tetardtek) for the first live anime-sama scraper (#28)

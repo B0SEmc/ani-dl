@@ -1,12 +1,13 @@
 //! Which anime of the source is which title on TMDB.
 
 use crate::library::LOCAL;
-use crate::naming::normalize_title;
-use crate::sources::{AnimeResult, Source};
-use crate::tmdb::{Id, Title};
+use crate::naming::{bare_title, normalize_title, season_title};
+use crate::sources::catalog::Catalog;
+use crate::sources::{AnimeResult, Site, Source};
+use crate::tmdb::{Id, Kind, Title};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Searches sent to the source for one title.
 const QUERIES: usize = 5;
@@ -63,10 +64,11 @@ impl Choices {
         self.0.insert(key.into(), choice);
     }
 
-    /// This title is this anime of the source, and no other one.
+    /// This title is this anime, and no other one of the same site.
     pub fn assign(&mut self, anime: &AnimeResult, title: Id, now: i64) {
         for (key, choice) in &mut self.0 {
-            if choice.title == Some(title) && !key.starts_with(LOCAL) {
+            let same_site = !key.starts_with(LOCAL) && Site::of(key) == anime.site();
+            if choice.title == Some(title) && same_site {
                 choice.title = None;
                 choice.updated = now;
             }
@@ -99,27 +101,60 @@ impl Choices {
     }
 }
 
-/// Results of the source first, with their title when there is no doubt, then
-/// the titles found on TMDB only.
-pub fn merge(source: &[AnimeResult], titles: &[Title], choices: &Choices) -> Vec<Line> {
+/// Results of the sites first, with their title when there is no doubt, then
+/// the titles found on TMDB only. Each site may have its own copy of a title.
+///
+/// `other_names`: the normalized names of some titles, French or not.
+pub fn merge(
+    source: &[AnimeResult],
+    titles: &[Title],
+    other_names: &HashMap<Id, HashSet<String>>,
+    choices: &Choices,
+) -> Vec<Line> {
+    let named = |name: &str, series: bool| {
+        let name = normalize_title(name);
+        let titles = || titles.iter().filter(|t| !series || t.id.kind == Kind::Tv);
+        let mut same: Vec<_> = titles().filter(|t| t.is_named(&name)).collect();
+        if same.is_empty() {
+            let others = |id| {
+                other_names
+                    .get(id)
+                    .is_some_and(|names| names.contains(&name))
+            };
+            same = titles().filter(|t| others(&t.id)).collect();
+        }
+        same
+    };
     let names: Vec<String> = source.iter().map(|a| normalize_title(&a.name)).collect();
     let mut used = HashSet::new();
     let mut lines = Vec::new();
     for (anime, name) in source.iter().zip(&names) {
+        // A dubbed version has the same title as the original one.
+        let bare = bare_title(&anime.name);
+        let dubbed = normalize_title(bare) != *name;
+        let mut season = 1;
         let title = match choices.get(&anime.slug) {
             Some(choice) => titles.iter().find(|t| Some(t.id) == choice.title),
             None => {
-                let mut same = titles.iter().filter(|t| t.is_named(name));
-                let alone = names.iter().filter(|n| *n == name).count() == 1;
-                same.next().filter(|_| alone && same.next().is_none())
+                let mut same = named(bare, false);
+                // TMDB has all the seasons of a series together.
+                if let Some((series, number)) = season_title(bare).filter(|_| same.is_empty()) {
+                    same = named(series, true);
+                    season = number;
+                }
+                let twins = source.iter().zip(&names);
+                let twins = twins.filter(|(a, n)| a.site() == anime.site() && *n == name);
+                let alone = twins.count() == 1;
+                same.pop().filter(|_| alone && same.is_empty())
             }
         };
-        let title = title.filter(|t| used.insert(t.id));
+        let title = title.filter(|t| used.insert((t.id, anime.site(), dubbed, season)));
         lines.push(Line {
             source: Some(anime.clone()),
             title: title.cloned(),
         });
     }
+    let used: HashSet<Id> = used.into_iter().map(|(id, ..)| id).collect();
     let others = titles.iter().filter(|t| !used.contains(&t.id));
     lines.extend(others.map(|title| Line {
         source: None,
@@ -128,7 +163,25 @@ pub fn merge(source: &[AnimeResult], titles: &[Title], choices: &Choices) -> Vec
     lines
 }
 
-/// Look for a title on the source, under each of its names.
+/// Look for a title on every site.
+pub fn find(catalog: &Catalog, names: &[String]) -> Result<SourceMatch> {
+    let answers = catalog.ask_all(|source| find_on_source(source, names));
+    let (mut near, mut failure) = (vec![], None);
+    // anime-sama has all the seasons of a title together, like TMDB.
+    for (_, answer) in answers.into_iter().rev() {
+        match answer {
+            Ok(found) if found.exact.is_some() => return Ok(found),
+            Ok(found) => near.extend(found.near),
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) if near.is_empty() => Err(e),
+        _ => Ok(SourceMatch { exact: None, near }),
+    }
+}
+
+/// Look for a title on one site, under each of its names.
 pub fn find_on_source(source: &dyn Source, names: &[String]) -> Result<SourceMatch> {
     let wanted: HashSet<String> = names
         .iter()
@@ -221,7 +274,7 @@ mod tests {
             title(2, "Re-Zéro", "y"),
             title(3, "z", "AUTRE"),
         ];
-        let lines = merge(&source, &titles, &Choices::default());
+        let lines = merge(&source, &titles, &HashMap::new(), &Choices::default());
         assert_eq!(
             summary(&lines),
             [
@@ -239,24 +292,78 @@ mod tests {
             title(1, "Fruits Basket", "a"),
             title(2, "Fruits Basket", "b"),
         ];
-        let lines = merge(&source, &titles, &Choices::default());
+        let lines = merge(&source, &titles, &HashMap::new(), &Choices::default());
         assert_eq!(
             summary(&lines),
             [(Some("fb"), None), (None, Some(1)), (None, Some(2))]
         );
         let source = [anime("a", "X"), anime("b", "x")];
-        let lines = merge(&source, &[title(1, "X", "")], &Choices::default());
+        let lines = merge(
+            &source,
+            &[title(1, "X", "")],
+            &HashMap::new(),
+            &Choices::default(),
+        );
         assert_eq!(lines.len(), 3);
         // Nothing left once normalized: not a common title.
         assert_eq!(
             merge(
                 &[anime("a", "!!")],
                 &[title(1, "??", "")],
+                &HashMap::new(),
                 &Choices::default()
             )
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn each_site_and_each_language_can_have_the_title() {
+        let source = [
+            anime("voiranime:n", "Naruto"),
+            anime("voiranime:n-vf", "Naruto (VF)"),
+            anime("naruto", "Naruto"),
+        ];
+        let lines = merge(
+            &source,
+            &[title(1, "Naruto", "")],
+            &HashMap::new(),
+            &Choices::default(),
+        );
+        assert_eq!(
+            summary(&lines),
+            [
+                (Some("voiranime:n"), Some(1)),
+                (Some("voiranime:n-vf"), Some(1)),
+                (Some("naruto"), Some(1))
+            ]
+        );
+        // Choosing it on a site changes nothing on the other one.
+        let mut choices = Choices::default();
+        choices.assign(&source[2], id(1), 1);
+        choices.assign(&source[0], id(1), 2);
+        choices.assign(&source[1], id(1), 3);
+        let titles = source.map(|a| choices.get(&a.slug).unwrap().title);
+        assert_eq!(titles, [None, Some(id(1)), Some(id(1))]);
+    }
+
+    #[test]
+    fn a_title_is_found_on_any_site() {
+        use crate::sources::catalog::tests::catalog;
+        let (voir, sama) = (anime("voiranime:t", "Titans"), anime("t", "titans"));
+        let other = anime("o", "Titans Junior");
+        let find = |voir, sama| find(&catalog(voir, sama), &names(&["Titans"]));
+        let exact = |found: Result<SourceMatch>| found.unwrap().exact;
+        let both = find(Some(vec![voir.clone()]), Some(vec![sama.clone()]));
+        assert_eq!(exact(both), Some(sama));
+        let one = find(Some(vec![voir.clone()]), Some(vec![other.clone()]));
+        assert_eq!(exact(one), Some(voir.clone()));
+        assert_eq!(exact(find(Some(vec![voir.clone()]), None)), Some(voir));
+        let near = find(None, Some(vec![other.clone()])).unwrap().near;
+        assert_eq!(near, [other]);
+        // Not found on a site, but the other one could not tell.
+        assert!(find(Some(vec![]), None).is_err());
     }
 
     #[test]
@@ -266,12 +373,12 @@ mod tests {
         let mut choices = Choices::default();
         choices.set("fb", "Fruits Basket", Some(id(2)), 1);
         assert_eq!(
-            summary(&merge(&source, &titles, &choices))[0],
+            summary(&merge(&source, &titles, &HashMap::new(), &choices))[0],
             (Some("fb"), Some(2))
         );
         choices.set("fb", "Fruits Basket", None, 2);
         assert_eq!(
-            summary(&merge(&source, &titles, &choices))[0],
+            summary(&merge(&source, &titles, &HashMap::new(), &choices))[0],
             (Some("fb"), None)
         );
     }
@@ -398,5 +505,69 @@ mod tests {
     fn a_blocked_source_is_an_error_not_an_absence() {
         let fake = Fake(vec![], Mutex::default());
         assert!(find_on_source(&fake, &names(&["Titans"])).is_err());
+    }
+
+    fn known_as(number: u64, names: &[&str]) -> HashMap<Id, HashSet<String>> {
+        let names = names.iter().map(|name| normalize_title(name)).collect();
+        HashMap::from([(id(number), names)])
+    }
+
+    #[test]
+    fn a_title_is_recognized_by_its_other_names_and_seasons() {
+        let source = [
+            anime("voiranime:f2-vf", "Sousou no Frieren 2 (VF)"),
+            anime("voiranime:f2", "Sousou no Frieren 2"),
+            anime("voiranime:f", "Sousou no Frieren"),
+            anime("frieren", "Frieren"),
+        ];
+        let titles = [
+            title(1, "Frieren", "葬送のフリーレン"),
+            title(2, "Autre", "x"),
+        ];
+        let names = known_as(1, &["Frieren", "Sousou no Frieren"]);
+        let lines = merge(&source, &titles, &names, &Choices::default());
+        assert_eq!(
+            summary(&lines),
+            [
+                (Some("voiranime:f2-vf"), Some(1)),
+                (Some("voiranime:f2"), Some(1)),
+                (Some("voiranime:f"), Some(1)),
+                (Some("frieren"), Some(1)),
+                (None, Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn another_name_is_not_enough_when_there_is_a_doubt() {
+        let source = [anime("voiranime:x", "X")];
+        let titles = [title(1, "A", "a"), title(2, "B", "b")];
+        let mut names = known_as(1, &["X"]);
+        names.extend(known_as(2, &["X"]));
+        let lines = merge(&source, &titles, &names, &Choices::default());
+        assert_eq!(lines[0].title, None);
+        // The main name of a title wins.
+        let titles = [title(1, "X", "a"), title(2, "B", "b")];
+        let lines = merge(&source, &titles, &names, &Choices::default());
+        assert_eq!(summary(&lines)[0], (Some("voiranime:x"), Some(1)));
+    }
+
+    #[test]
+    fn the_second_movie_is_not_the_first_one() {
+        let mut movie = title(1, "Toy", "t");
+        movie.id.kind = Kind::Movie;
+        let find = |titles: &[Title]| {
+            let source = [anime("voiranime:t", "Toy 2")];
+            merge(&source, titles, &HashMap::new(), &Choices::default())[0]
+                .title
+                .as_ref()
+                .map(|t| t.id.id)
+        };
+        assert_eq!(find(&[movie]), None);
+        assert_eq!(find(&[title(3, "Toy", "t")]), Some(3));
+        assert_eq!(
+            find(&[title(3, "Toy", "t"), title(4, "Toy 2", "u")]),
+            Some(4)
+        );
     }
 }

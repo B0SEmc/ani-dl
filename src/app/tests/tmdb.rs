@@ -59,6 +59,7 @@ fn search(app: &mut App, source: &[AnimeResult], titles: &[Title]) {
     };
     app.update(Msg::Searched {
         seq,
+        site: Site::AnimeSama,
         result: Ok(source.to_vec()),
     });
     app.update(Msg::Titles {
@@ -127,7 +128,11 @@ fn the_selection_stays_on_the_same_anime_when_the_other_answer_arrives() {
     });
     press(&mut app, KeyCode::Down);
     let result = Ok(vec![anime("Autre"), anime("Encore"), anime("Bleach")]);
-    app.update(Msg::Searched { seq, result });
+    app.update(Msg::Searched {
+        seq,
+        site: Site::AnimeSama,
+        result,
+    });
     let line = &app.search.lines[app.search.selected];
     assert_eq!(line.title.as_ref().unwrap().id, id(2));
     assert_eq!(
@@ -146,13 +151,14 @@ fn each_side_can_fail_alone() {
     };
     app.update(Msg::Searched {
         seq,
+        site: Site::AnimeSama,
         result: Err("403".into()),
     });
     app.update(Msg::Titles {
         seq,
         result: Ok(vec![title(1, "Naruto")]),
     });
-    assert_eq!(app.search.error.as_deref(), Some("403"));
+    assert_eq!(app.search.errors, [(Site::AnimeSama, "403".into())]);
     assert_eq!(app.search.lines.len(), 1);
     press(&mut app, KeyCode::Esc);
     let effects = keys(&mut app, "r");
@@ -161,6 +167,7 @@ fn each_side_can_fail_alone() {
     };
     app.update(Msg::Searched {
         seq,
+        site: Site::AnimeSama,
         result: Ok(vec![anime("Naruto")]),
     });
     app.update(Msg::Titles {
@@ -620,6 +627,24 @@ fn namesakes_of_the_source_are_not_identified() {
 }
 
 #[test]
+fn the_same_anime_on_two_sites_is_not_a_namesake() {
+    let mut app = with_key(Setup::default());
+    let copy = |slug: &str, name: &str| AnimeResult {
+        name: name.into(),
+        slug: slug.into(),
+    };
+    let copies = [
+        copy("voiranime:a-vf", "Fruits Basket (VF)"),
+        copy("a", "Fruits Basket (VF)"),
+    ];
+    search(&mut app, &copies, &[]);
+    // The language is not a part of the title.
+    let name = "Fruits Basket".into();
+    let key = "voiranime:a-vf".into();
+    assert_eq!(wait(&mut app), [Effect::Identify { key, name }]);
+}
+
+#[test]
 fn close_results_wait_for_the_user_to_come_back() {
     let mut app = with_key(Setup::default());
     open_trend(&mut app);
@@ -640,4 +665,87 @@ fn close_results_wait_for_the_user_to_come_back() {
     assert!(app.modal.is_none());
     assert_eq!(keys(&mut app, "m"), []);
     assert_eq!(pick(&app).candidates, near);
+}
+
+/// Search on voiranime, which uses the Japanese names, then on TMDB.
+fn search_seasons(app: &mut App) -> (Vec<AnimeResult>, Effects) {
+    let copy = |slug: &str, name: &str| AnimeResult {
+        name: name.into(),
+        slug: slug.into(),
+    };
+    let results = vec![
+        copy("voiranime:s2", "Sousou no Frieren 2"),
+        copy("voiranime:s1", "Sousou no Frieren"),
+    ];
+    keys(app, "/x");
+    let Effect::Search { seq, .. } = press(app, KeyCode::Enter)[0] else {
+        panic!()
+    };
+    let titles = (1..=5).map(|n| title(n, &format!("T{n}"))).collect();
+    let nothing = app.update(Msg::Titles {
+        seq,
+        result: Ok(titles),
+    });
+    assert_eq!(nothing, []);
+    let effects = app.update(Msg::Searched {
+        seq,
+        site: Site::VoirAnime,
+        result: Ok(results.clone()),
+    });
+    press(app, KeyCode::Esc);
+    (results, effects)
+}
+
+fn frieren() -> Sheet {
+    let mut sheet = sheet(2, "T2");
+    sheet.names.push("Sousou no Frieren".into());
+    sheet
+}
+
+#[test]
+fn results_are_joined_to_a_title_by_its_other_names() {
+    let mut app = with_key(Setup::default());
+    let (results, effects) = search_seasons(&mut app);
+    // The first titles only: no more requests than needed.
+    assert_eq!(effects, [1, 2, 3].map(|n| Effect::LoadSheet(id(n))));
+    press(&mut app, KeyCode::Down);
+    let joined = |app: &App| -> Vec<Option<u64>> {
+        let lines = app.search.lines.iter().filter(|l| l.source.is_some());
+        lines.map(|l| l.title.as_ref().map(|t| t.id.id)).collect()
+    };
+    app.update(Msg::Sheet {
+        id: id(2),
+        result: Ok(frieren()),
+    });
+    // Another title may still have the same name.
+    assert_eq!(joined(&app), [None, None]);
+    app.update(Msg::Sheet {
+        id: id(1),
+        result: Ok(sheet(1, "T1")),
+    });
+    app.update(Msg::Sheet {
+        id: id(3),
+        result: Err("réseau".into()),
+    });
+    assert_eq!(joined(&app), [Some(2), Some(2)]);
+    let selected = &app.search.lines[app.search.selected];
+    assert_eq!(selected.source.as_ref(), Some(&results[1]));
+    assert_eq!(app.search.lines.len(), 6);
+    assert_eq!(shown_id(&app), Some(2));
+}
+
+#[test]
+fn nothing_more_is_asked_when_every_result_has_its_title() {
+    let mut app = with_key(Setup::default());
+    keys(&mut app, "/x");
+    let Effect::Search { seq, .. } = press(&mut app, KeyCode::Enter)[0] else {
+        panic!()
+    };
+    app.update(Msg::Searched {
+        seq,
+        site: Site::AnimeSama,
+        result: Ok(vec![anime("Naruto")]),
+    });
+    let result = Ok(vec![title(1, "Naruto"), title(2, "Bleach")]);
+    assert_eq!(app.update(Msg::Titles { seq, result }), []);
 }

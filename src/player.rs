@@ -1,6 +1,8 @@
 //! Playing a video with `mpv`, and following the position.
 
+use crate::hosts::Stream;
 use crate::process::{CancelToken, collect_lines, own_group};
+use crate::sources::USER_AGENT;
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::Path;
@@ -11,11 +13,43 @@ use std::time::Duration;
 const POSITION_SCRIPT: &str = include_str!("position.lua");
 const POLL: Duration = Duration::from_millis(250);
 
-/// Play a file or a web page until the end. `on_position` receives the
+/// What `mpv` needs to open a video.
+#[derive(Debug, Default)]
+pub struct Target {
+    address: String,
+    options: Vec<String>,
+}
+
+impl Target {
+    pub fn file(path: &Path) -> Self {
+        Self {
+            address: path.display().to_string(),
+            options: vec![],
+        }
+    }
+
+    /// `title`: shown by the window, instead of the address.
+    pub fn stream(stream: &Stream, title: &str) -> Self {
+        let mut options = vec![format!("--force-media-title={title}")];
+        if let Some(referer) = &stream.referer {
+            options.push(format!("--referrer={referer}"));
+        }
+        let address = match stream.page {
+            true => format!("ytdl://{}", stream.url),
+            false => {
+                options.push(format!("--user-agent={USER_AGENT}"));
+                stream.url.clone()
+            }
+        };
+        Self { address, options }
+    }
+}
+
+/// Play a video until the end. `on_position` receives the
 /// position and the duration, in seconds.
 pub fn play(
     program: &Path,
-    target: &str,
+    target: &Target,
     start: f64,
     mut on_position: impl FnMut(f64, f64),
     cancel: &CancelToken,
@@ -29,13 +63,14 @@ pub fn play(
     let mut child = own_group(&mut Command::new(program))
         .arg(format!("--script={}", script.display()))
         .arg(format!("--start={start}"))
+        .args(&target.options)
         .args([
             "--force-window=immediate",
             "--input-terminal=no",
             "--msg-level=all=error",
             "--",
         ])
-        .arg(target)
+        .arg(&target.address)
         .env("ANIDL_POSITION_FILE", &position_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -109,7 +144,7 @@ printf '%s\n' "$@" > "$(dirname "$0")/args"
         let mut seen = Vec::new();
         play(
             &program,
-            "/v/a.mkv",
+            &Target::file(Path::new("/v/a.mkv")),
             12.0,
             |p, d| seen.push((p, d)),
             &CancelToken::default(),
@@ -122,10 +157,35 @@ printf '%s\n' "$@" > "$(dirname "$0")/args"
     }
 
     #[test]
+    fn a_stream_is_opened_like_its_host_wants() {
+        let mut stream = Stream {
+            url: "https://a/x.m3u8".into(),
+            referer: Some("https://a/".into()),
+            height: None,
+            page: false,
+            player: String::new(),
+        };
+        let target = Target::stream(&stream, "Naruto S1E01");
+        assert_eq!(target.address, "https://a/x.m3u8");
+        assert_eq!(
+            target.options,
+            [
+                "--force-media-title=Naruto S1E01",
+                "--referrer=https://a/",
+                "--user-agent=ani-dl"
+            ]
+        );
+        (stream.page, stream.referer) = (true, None);
+        let target = Target::stream(&stream, "N");
+        assert_eq!(target.address, "ytdl://https://a/x.m3u8");
+        assert_eq!(target.options, ["--force-media-title=N"]);
+    }
+
+    #[test]
     fn a_missing_player_points_to_doctor() {
         let err = play(
             Path::new("/nulle/part"),
-            "x",
+            &Target::default(),
             0.0,
             |_, _| {},
             &CancelToken::default(),
@@ -141,7 +201,14 @@ printf '%s\n' "$@" > "$(dirname "$0")/args"
             "mpv",
             "echo 'dyld: Library not loaded: x' >&2; kill -ABRT $$",
         );
-        let err = play(&program, "x", 0.0, |_, _| {}, &CancelToken::default()).unwrap_err();
+        let err = play(
+            &program,
+            &Target::default(),
+            0.0,
+            |_, _| {},
+            &CancelToken::default(),
+        )
+        .unwrap_err();
         let message = format!("{err:#}");
         assert!(
             message.contains("ani-dl doctor") && message.contains("Library not loaded"),
@@ -153,7 +220,14 @@ printf '%s\n' "$@" > "$(dirname "$0")/args"
     fn an_unreadable_video_gives_the_reason() {
         let dir = TestDir::new();
         let program = dir.script("mpv", "echo '[ytdl_hook] ERROR: introuvable'; exit 2");
-        let err = play(&program, "x", 0.0, |_, _| {}, &CancelToken::default()).unwrap_err();
+        let err = play(
+            &program,
+            &Target::default(),
+            0.0,
+            |_, _| {},
+            &CancelToken::default(),
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("introuvable"), "{err:#}");
     }
 
@@ -161,6 +235,13 @@ printf '%s\n' "$@" > "$(dirname "$0")/args"
     fn quitting_after_a_position_is_not_an_error() {
         let dir = TestDir::new();
         let program = dir.script("mpv", &format!("{WRITE}echo '5 10' > \"$out\"; exit 4"));
-        play(&program, "x", 0.0, |_, _| {}, &CancelToken::default()).unwrap();
+        play(
+            &program,
+            &Target::default(),
+            0.0,
+            |_, _| {},
+            &CancelToken::default(),
+        )
+        .unwrap();
     }
 }

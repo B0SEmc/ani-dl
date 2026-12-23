@@ -6,10 +6,10 @@ use crate::matching::{Choices, SourceMatch};
 use crate::naming::{self, normalize_title};
 use crate::posters::Poster;
 use crate::process::now;
-use crate::sources::AnimeResult;
-use crate::tmdb::{Id, Sheet, Title, Token};
+use crate::sources::{AnimeResult, Site};
+use crate::tmdb::{CHECKED, Id, Sheet, Title, Token};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Ticks spent on an anime before asking about it: crossing a list quickly
 /// sends no request.
@@ -30,6 +30,8 @@ pub struct Tmdb {
     /// Every title received, for its summary.
     titles: HashMap<Id, Title>,
     sheets: HashMap<Id, Load<Sheet>>,
+    /// Every name of these titles, normalized.
+    names: HashMap<Id, HashSet<String>>,
     posters: HashMap<String, Load<Poster>>,
     focus: Option<Subject>,
     /// Ticks left before asking about `focus`.
@@ -135,11 +137,29 @@ impl Tmdb {
         let sheet = match result {
             Ok(sheet) => {
                 self.titles.insert(id, sheet.title.clone());
+                let names = sheet.names.iter().map(|name| normalize_title(name));
+                self.names.insert(id, names.collect());
                 Load::Ready(sheet)
             }
             Err(error) => Load::Failed(error),
         };
         self.sheets.insert(id, sheet);
+    }
+
+    /// Names of the first titles, once all of them are known: two titles may
+    /// have the same one.
+    pub(super) fn names_of(&self, titles: &[Title]) -> HashMap<Id, HashSet<String>> {
+        let mut found = HashMap::new();
+        for title in titles.iter().take(CHECKED) {
+            match (self.names.get(&title.id), self.sheets.get(&title.id)) {
+                (Some(names), _) => {
+                    found.insert(title.id, names.clone());
+                }
+                (None, Some(Load::Failed(_))) => {}
+                _ => return HashMap::new(),
+            }
+        }
+        found
     }
 
     pub fn poster(&self, title: &Title) -> Option<&Load<Poster>> {
@@ -220,9 +240,9 @@ impl App {
                     },
                 })
             }
-            Tab::Library if self.loose.is_none() => {
-                let anime = self.library.animes.get(self.library_selected)?;
-                Some(self.folder_subject(&anime.name))
+            Tab::Library => {
+                let lines = self.tree.lines();
+                Some(self.folder_subject(lines.get(self.library_selected)?.anime?))
             }
             _ => None,
         }
@@ -299,7 +319,7 @@ impl App {
             }
             (Load::Idle, Some(key)) => {
                 tmdb.guesses.insert(key.clone(), Load::Loading);
-                let name = subject.name;
+                let name = naming::bare_title(&subject.name).to_string();
                 return vec![Effect::Identify { key, name }];
             }
             _ => return vec![],
@@ -318,11 +338,13 @@ impl App {
         effects
     }
 
-    /// Does the source have another anime with this name?
+    /// Does the same site have another anime with this name?
     fn has_twin(&self, subject: &Subject) -> bool {
         let name = normalize_title(&subject.name);
         self.search.results.iter().any(|anime| {
-            subject.key.as_ref() != Some(&anime.slug) && normalize_title(&anime.name) == name
+            let key = subject.key.as_ref();
+            key.is_some_and(|key| *key != anime.slug && Site::of(key) == anime.site())
+                && normalize_title(&anime.name) == name
         }) && subject
             .key
             .as_ref()
@@ -344,6 +366,28 @@ impl App {
 
     pub(super) fn on_sheet(&mut self, id: Id, result: Result<Sheet, String>) {
         self.tmdb.receive_sheet(id, result);
+        // Its names may be those of a result.
+        if !self.search.stale {
+            self.refresh_lines();
+        }
+    }
+
+    /// Ask for the other names of the titles, if a result still has none.
+    pub(super) fn check_names(&mut self) -> Effects {
+        let search = &self.search;
+        let mut lines = search.lines.iter();
+        if search.stale || !lines.any(|l| l.source.is_some() && l.title.is_none()) {
+            return vec![];
+        }
+        let mut effects = vec![];
+        for title in search.titles.iter().take(CHECKED) {
+            let sheet = self.tmdb.sheets.entry(title.id).or_default();
+            if *sheet == Load::Idle && !self.tmdb.names.contains_key(&title.id) {
+                *sheet = Load::Loading;
+                effects.push(Effect::LoadSheet(title.id));
+            }
+        }
+        effects
     }
 
     pub(super) fn on_poster(&mut self, path: String, result: Result<Poster, String>) {

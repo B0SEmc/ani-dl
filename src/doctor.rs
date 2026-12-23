@@ -1,5 +1,6 @@
 //! `ani-dl doctor`: check what the app depends on.
 
+use crate::sources::voir_anime;
 use crate::tmdb::{Client, Token};
 use crate::{cloudflare, config, posters, settings, ui};
 use ratatui_image::picker::ProtocolType;
@@ -69,12 +70,19 @@ pub fn run() -> bool {
 
     match config::resolve_base_url() {
         Ok(mirror) => {
-            println!("✓ source : {}", mirror.url);
+            println!("✓ anime-sama : {}", mirror.url);
             if let Some(notice) = mirror.notice {
                 println!("    {}", notice.replace('\n', "\n    "));
             }
         }
-        Err(e) => println!("✗ source : {}", format!("{e:#}").replace('\n', "\n    ")),
+        Err(e) => println!(
+            "✗ anime-sama : {}",
+            format!("{e:#}").replace('\n', "\n    ")
+        ),
+    }
+    match voir_anime::find_domain() {
+        Ok(url) => println!("✓ voiranime : {url}"),
+        Err(e) => println!("✗ voiranime : {}", format!("{e:#}").replace('\n', "\n    ")),
     }
 
     let folder = settings::config_dir();

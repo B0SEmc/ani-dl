@@ -1,7 +1,9 @@
 //! Download queue and history, and the `yt-dlp` runner.
 
+use crate::hosts::{Stream, best_stream};
 use crate::process::{CancelToken, collect_lines, lines, own_group};
 use crate::progress::EpisodeKey;
+use crate::sources::{USER_AGENT, Video};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +26,8 @@ pub struct Transfer {
     /// Bytes per second.
     pub speed: Option<f64>,
     pub eta: Option<u64>,
+    /// Player and quality it comes from.
+    pub player: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,12 +37,22 @@ pub struct Download {
     pub title: String,
     pub key: EpisodeKey,
     pub lang: String,
-    pub url: String,
+    #[serde(alias = "url")]
+    pub video: Video,
     pub dir: PathBuf,
     pub status: Status,
     /// Interrupted by the end of the app: waits for the user's agreement.
     #[serde(default)]
     pub held: bool,
+    /// Stopped by the user, until they resume it.
+    #[serde(default)]
+    pub paused: bool,
+    /// Its program is being stopped, to go back in the queue.
+    #[serde(skip)]
+    stopping: bool,
+    /// Player and quality of what is already on the disk.
+    #[serde(default)]
+    pub player: Option<String>,
     #[serde(skip)]
     pub transfer: Transfer,
     /// End of the download, in milliseconds since the Unix epoch.
@@ -62,7 +76,7 @@ pub struct Request {
     pub title: String,
     pub key: EpisodeKey,
     pub lang: String,
-    pub url: String,
+    pub video: Video,
     pub dir: PathBuf,
 }
 
@@ -78,10 +92,13 @@ impl Queue {
             title: request.title,
             key: request.key,
             lang: request.lang,
-            url: request.url,
+            video: request.video,
             dir: request.dir,
             status: Status::Queued,
             held: false,
+            paused: false,
+            stopping: false,
+            player: None,
             transfer: Transfer::default(),
             finished: None,
             file: None,
@@ -95,7 +112,7 @@ impl Queue {
         let free = limit.saturating_sub(self.running());
         self.items
             .iter_mut()
-            .filter(|d| d.status == Status::Queued && !d.held)
+            .filter(|d| d.status == Status::Queued && !d.held && !d.paused)
             .take(free)
             .map(|d| {
                 d.status = Status::Running;
@@ -132,12 +149,49 @@ impl Queue {
             .count()
     }
 
+    /// Running, or as soon as there is room.
+    pub fn going(&self) -> usize {
+        let going = |d: &&Download| d.is_active() && !d.held && !d.paused;
+        self.items.iter().filter(going).count()
+    }
+
+    /// `true` if its program must be stopped.
+    pub fn pause(&mut self, id: u64) -> bool {
+        let Some(download) = self.get_mut(id).filter(|d| d.is_active()) else {
+            return false;
+        };
+        download.paused = true;
+        download.stopping = download.status == Status::Running;
+        download.stopping
+    }
+
+    /// Let a download go on, whatever stopped it.
+    pub fn resume(&mut self, id: u64) {
+        if let Some(download) = self.get_mut(id) {
+            download.paused = false;
+            download.held = false;
+        }
+    }
+
+    /// Stopped for good: a pause in progress does not matter anymore.
+    pub fn abandon(&mut self, id: u64) {
+        if let Some(download) = self.get_mut(id) {
+            download.paused = false;
+            download.stopping = false;
+        }
+    }
+
     pub fn finish(&mut self, id: u64, outcome: Outcome, now: i64) {
         let Some(download) = self.get_mut(id) else {
             return;
         };
+        if std::mem::take(&mut download.stopping) && outcome == Outcome::Cancelled {
+            download.status = Status::Queued;
+            return;
+        }
         download.finished = Some(now);
         download.held = false;
+        download.paused = false;
         download.status = match outcome {
             Outcome::Done { file, size } => {
                 download.file = file;
@@ -177,7 +231,8 @@ impl Queue {
     pub fn suspend(&mut self) {
         for download in self.items.iter_mut().filter(|d| d.is_active()) {
             download.status = Status::Queued;
-            download.held = true;
+            download.stopping = false;
+            download.held = !download.paused;
         }
     }
 
@@ -187,13 +242,14 @@ impl Queue {
         }
     }
 
-    /// Display order: running, waiting, then the most recent history first.
+    /// Display order: running, waiting, paused, then the most recent history first.
     pub fn sorted(&self) -> Vec<&Download> {
         let mut list: Vec<_> = self.items.iter().collect();
         list.sort_by_key(|d| match d.status {
+            _ if d.is_active() && d.paused => (2, 0),
             Status::Running => (0, 0),
             Status::Queued => (1, 0),
-            _ => (2, -d.finished.unwrap_or(0)),
+            _ => (3, -d.finished.unwrap_or(0)),
         });
         list
     }
@@ -218,17 +274,51 @@ pub enum Outcome {
 const PROGRESS_TAG: &str = "ANIDL ";
 const FILE_TAG: &str = "ANIFILE ";
 
-/// Run `yt-dlp` until the end of the download.
+/// Find the best quality, then download it.
 pub fn run(
     program: &Path,
     download: &Download,
     mut on_progress: impl FnMut(Transfer),
     cancel: &CancelToken,
 ) -> Outcome {
+    match best_stream(program, &download.video, cancel) {
+        Ok(stream) => {
+            let follow = |transfer| {
+                on_progress(Transfer {
+                    player: Some(stream.player.clone()),
+                    ..transfer
+                });
+            };
+            fetch(program, download, &stream, follow, cancel)
+        }
+        Err(_) if cancel.is_cancelled() => Outcome::Cancelled,
+        Err(e) => Outcome::Failed(format!("{e:#}")),
+    }
+}
+
+/// Run `yt-dlp` until the end of the download.
+fn fetch(
+    program: &Path,
+    download: &Download,
+    stream: &Stream,
+    mut on_progress: impl FnMut(Transfer),
+    cancel: &CancelToken,
+) -> Outcome {
     // `%` starts a field in yt-dlp's output template.
     let path = download.dir.join(&download.title).display().to_string();
     let output = path.replace('%', "%%") + ".%(ext)s";
-    let child = own_group(&mut Command::new(program))
+    let mut command = Command::new(program);
+    if let Some(referer) = &stream.referer {
+        command.args(["--referer", referer]);
+    }
+    if !stream.page {
+        command.args(["--user-agent", USER_AGENT]);
+    }
+    // `yt-dlp` continues what is on the disk, but it may be another video.
+    if download.player.as_ref() != Some(&stream.player) {
+        command.arg("--no-continue");
+    }
+    let child = own_group(&mut command)
         .args([
             "--newline",
             "--progress",
@@ -245,7 +335,7 @@ pub fn run(
         .arg("-o")
         .arg(output)
         .arg("--")
-        .arg(&download.url)
+        .arg(&stream.url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -308,6 +398,7 @@ fn parse_transfer(line: &str) -> Option<Transfer> {
         total: values.next()?.map(|v| v as u64),
         speed: values.next()?,
         eta: values.next()?.map(|v| v as u64),
+        player: None,
     })
 }
 
@@ -324,7 +415,11 @@ mod tests {
                 number,
             },
             lang: "vostfr".into(),
-            url: "https://sendvid.com/x".into(),
+            video: Video {
+                players: vec!["https://video.sibnet.ru/x".into()],
+                links: vec![],
+                page: None,
+            },
             dir: "/videos/100% Naruto/S1".into(),
         }
     }
@@ -387,6 +482,16 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_saved_by_an_older_version_is_still_read() {
+        let mut text = serde_json::to_value(queue(1)).unwrap();
+        let item = text[0].as_object_mut().unwrap();
+        item.remove("video");
+        item.insert("url".into(), "https://video.sibnet.ru/x".into());
+        let read: Queue = serde_json::from_value(text).unwrap();
+        assert_eq!(read, queue(1));
+    }
+
+    #[test]
     fn a_failed_download_can_be_retried() {
         let mut q = queue(1);
         let id = q.start_next(1)[0].id;
@@ -423,6 +528,35 @@ mod tests {
             q.items.remove(0)
         }
 
+        /// Already chosen: nothing to ask to a host.
+        fn stream() -> Stream {
+            Stream {
+                url: "https://sendvid.com/x.mp4".into(),
+                referer: Some("https://sendvid.com/".into()),
+                height: Some(720),
+                page: false,
+                player: "sendvid.com 720".into(),
+            }
+        }
+
+        #[test]
+        fn a_player_is_chosen_before_the_download() {
+            let dir = TestDir::new();
+            let program = dir.script(
+                "yt-dlp",
+                r#"case "$*" in
+*"--print height -- https://video.sibnet.ru/x") echo 720 ;;
+*"-- https://video.sibnet.ru/x") printf 1 > "$(dirname "$0")/v"; echo "ANIFILE $(dirname "$0")/v" ;;
+*) exit 1 ;;
+esac"#,
+            );
+            let outcome = run(&program, &item(&dir), |_| {}, &CancelToken::default());
+            assert!(
+                matches!(outcome, Outcome::Done { size: Some(1), .. }),
+                "{outcome:?}"
+            );
+        }
+
         #[test]
         fn progress_and_final_file_are_reported() {
             let dir = TestDir::new();
@@ -436,9 +570,10 @@ printf 12345 > "$(dirname "$0")/out.mp4"
 echo "ANIFILE $(dirname "$0")/out.mp4""#,
             );
             let mut seen = Vec::new();
-            let outcome = run(
+            let outcome = fetch(
                 &program,
                 &item(&dir),
+                &stream(),
                 |t| seen.push(t),
                 &CancelToken::default(),
             );
@@ -449,7 +584,8 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
                         received: 512,
                         total: Some(1024),
                         speed: Some(2048.5),
-                        eta: Some(3)
+                        eta: Some(3),
+                        ..Default::default()
                     },
                     Transfer {
                         received: 1024,
@@ -471,7 +607,26 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
                 args.contains("/100%% Naruto/S1/100%% Naruto S1E01.%(ext)s"),
                 "{args}"
             );
-            assert!(args.ends_with("--\nhttps://sendvid.com/x\n"), "{args}");
+            assert!(args.ends_with("--\nhttps://sendvid.com/x.mp4\n"), "{args}");
+            assert!(args.contains("--referer\nhttps://sendvid.com/\n"), "{args}");
+        }
+
+        /// The end of a video never follows the start of another one.
+        #[test]
+        fn a_download_only_continues_with_the_same_player() {
+            let dir = TestDir::new();
+            let program = dir.script("yt-dlp", r#"printf '%s\n' "$@" > "$(dirname "$0")/args""#);
+            let mut item = item(&dir);
+            for (last, restarts) in [
+                (None, true),
+                (Some("sendvid.com 720"), false),
+                (Some("sibnet.ru 720"), true),
+            ] {
+                item.player = last.map(str::to_string);
+                fetch(&program, &item, &stream(), |_| {}, &CancelToken::default());
+                let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+                assert_eq!(args.contains("--no-continue"), restarts, "{last:?}");
+            }
         }
 
         #[test]
@@ -481,7 +636,13 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
                 "yt-dlp",
                 "echo 'WARNING: rien' >&2; echo 'ERROR: [sendvid] x: Video introuvable' >&2; echo fin >&2; exit 1",
             );
-            let outcome = run(&program, &item(&dir), |_| {}, &CancelToken::default());
+            let outcome = fetch(
+                &program,
+                &item(&dir),
+                &stream(),
+                |_| {},
+                &CancelToken::default(),
+            );
             assert_eq!(
                 outcome,
                 Outcome::Failed("[sendvid] x: Video introuvable".into())
@@ -504,7 +665,13 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
         fn a_silent_failure_points_to_doctor() {
             let dir = TestDir::new();
             let program = dir.script("yt-dlp", "exit 1");
-            let outcome = run(&program, &item(&dir), |_| {}, &CancelToken::default());
+            let outcome = fetch(
+                &program,
+                &item(&dir),
+                &stream(),
+                |_| {},
+                &CancelToken::default(),
+            );
             assert!(matches!(outcome, Outcome::Failed(m) if m.contains("ani-dl doctor")));
         }
 
@@ -515,7 +682,13 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
             let program = dir.script("yt-dlp", "echo 'ANIDL 1 2 3 4'; sleep 6; echo fin");
             let cancel = CancelToken::default();
             let start = Instant::now();
-            let outcome = run(&program, &item(&dir), |_| cancel.cancel(), &cancel);
+            let outcome = fetch(
+                &program,
+                &item(&dir),
+                &stream(),
+                |_| cancel.cancel(),
+                &cancel,
+            );
             assert_eq!(outcome, Outcome::Cancelled);
             assert!(start.elapsed() < Duration::from_secs(3));
         }
@@ -526,7 +699,13 @@ echo "ANIFILE $(dirname "$0")/out.mp4""#,
             let program = dir.script("yt-dlp", "echo 'ANIDL 1 2 3 4'; exec sleep 30");
             let cancel = CancelToken::default();
             let start = Instant::now();
-            let outcome = run(&program, &item(&dir), |_| cancel.cancel(), &cancel);
+            let outcome = fetch(
+                &program,
+                &item(&dir),
+                &stream(),
+                |_| cancel.cancel(),
+                &cancel,
+            );
             assert_eq!(outcome, Outcome::Cancelled);
             assert!(start.elapsed() < Duration::from_secs(5));
         }

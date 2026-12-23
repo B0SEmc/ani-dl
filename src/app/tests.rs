@@ -1,5 +1,7 @@
 use super::*;
 mod panel;
+mod pause;
+mod picker;
 mod resume;
 mod tmdb;
 
@@ -42,6 +44,14 @@ fn ctrl_c(app: &mut App) -> Effects {
         KeyCode::Char('c'),
         KeyModifiers::CONTROL,
     )))
+}
+
+fn video(url: &str) -> Video {
+    Video {
+        players: vec![url.into()],
+        links: vec![],
+        page: None,
+    }
 }
 
 fn anime(slug: &str) -> AnimeResult {
@@ -94,6 +104,7 @@ fn open(app: &mut App) -> Effects {
     };
     app.update(Msg::Searched {
         seq,
+        site: Site::AnimeSama,
         result: Ok(vec![anime("naruto")]),
     });
     press(app, KeyCode::Enter)
@@ -119,7 +130,8 @@ fn episodes(app: &mut App, lang: &str, hosts: &[(u32, &str)]) {
         .iter()
         .map(|(number, host)| Episode {
             number: *number,
-            url: format!("{host}{number}"),
+            label: None,
+            video: video(&format!("{host}{number}")),
         })
         .collect();
     app.update(Msg::Episodes {
@@ -145,7 +157,7 @@ fn key(number: u32) -> EpisodeKey {
 }
 
 fn notice(app: &App) -> &str {
-    app.notice.as_ref().map_or("", |n| &n.text)
+    app.journal.toasts.last().map_or("", |t| &t.entry.text)
 }
 
 #[test]
@@ -199,10 +211,12 @@ fn an_outdated_search_answer_is_ignored() {
     };
     app.update(Msg::Searched {
         seq: *new,
+        site: Site::AnimeSama,
         result: Ok(vec![anime("ab")]),
     });
     app.update(Msg::Searched {
         seq: *old,
+        site: Site::AnimeSama,
         result: Ok(vec![anime("a")]),
     });
     assert_eq!(app.search.results, [anime("ab")]);
@@ -218,9 +232,10 @@ fn a_failed_search_shows_its_reason_and_can_be_retried() {
     };
     app.update(Msg::Searched {
         seq,
+        site: Site::AnimeSama,
         result: Err("403".into()),
     });
-    assert_eq!(app.search.error.as_deref(), Some("403"));
+    assert_eq!(app.search.errors, [(Site::AnimeSama, "403".into())]);
     press(&mut app, KeyCode::Esc);
     assert!(matches!(keys(&mut app, "r")[..], [Effect::Search { .. }]));
 }
@@ -286,7 +301,8 @@ fn enter_streams_then_prefers_the_local_file() {
     open_episodes(&mut app, 2);
     let effects = press(&mut app, KeyCode::Enter);
     let streamed = Effect::Play {
-        target: format!("ytdl://{PLAYABLE}1"),
+        media: Media::Online(video(&format!("{PLAYABLE}1"))),
+        title: "Naruto S1E01".into(),
         key: key(1),
         start: 0.0,
     };
@@ -305,7 +321,8 @@ fn enter_streams_then_prefers_the_local_file() {
     app.update(library(vec![local("Naruto", "S1", &[(1, "vostfr")])]));
     let effects = press(&mut app, KeyCode::Enter);
     let file = Effect::Play {
-        target: "/videos/Naruto/S1/1-vostfr.mkv".into(),
+        media: Media::File("/videos/Naruto/S1/1-vostfr.mkv".into()),
+        title: "1-vostfr".into(),
         key: key(1),
         start: 95.0,
     };
@@ -322,23 +339,31 @@ fn a_file_in_another_language_does_not_replace_the_wanted_one() {
     )]));
     open_episodes(&mut app, 2);
     let effects = press(&mut app, KeyCode::Enter);
-    assert!(matches!(&effects[..], [Effect::Play { target, .. }] if target.starts_with("ytdl://")));
+    assert!(matches!(
+        &effects[..],
+        [Effect::Play {
+            media: Media::Online(_),
+            ..
+        }]
+    ));
     app.update(Msg::Played(Ok(())));
     press(&mut app, KeyCode::End);
     let effects = press(&mut app, KeyCode::Enter);
-    assert!(matches!(&effects[..], [Effect::Play { target, .. }] if target.ends_with("3-vf.mkv")));
+    assert!(
+        matches!(&effects[..], [Effect::Play { media: Media::File(path), .. }] if path.ends_with("3-vf.mkv"))
+    );
 }
 
 #[test]
 fn an_unsupported_host_offers_the_browser() {
     let mut app = app();
     open_season(&mut app, &["vostfr"], false);
-    episodes(&mut app, "vostfr", &[(1, "https://vidmoly.to/")]);
+    episodes(&mut app, "vostfr", &[(1, "https://exemple.org/")]);
     assert!(press(&mut app, KeyCode::Enter).is_empty());
-    assert!(notice(&app).contains("vidmoly.to"));
+    assert!(notice(&app).contains("exemple.org"));
     assert_eq!(
         keys(&mut app, "b"),
-        [Effect::Open("https://vidmoly.to/1".into())]
+        [Effect::Open("https://exemple.org/1".into())]
     );
     assert!(keys(&mut app, "t").is_empty());
 }
@@ -541,6 +566,7 @@ fn positions_follow_a_folder_once_linked() {
     assert_eq!(query, "Naruto");
     app.update(Msg::Searched {
         seq: *seq,
+        site: Site::AnimeSama,
         result: Ok(vec![anime("naruto")]),
     });
     press(&mut app, KeyCode::Enter);
@@ -587,13 +613,44 @@ fn ctrl_c_works_while_typing_and_in_windows() {
 }
 
 #[test]
-fn errors_stay_until_escape() {
+fn escape_closes_the_errors_before_anything_else() {
     let mut app = app();
+    app.update(library(vec![local("Naruto", "S1", &[(1, "vf")])]));
+    keys(&mut app, "3");
+    press(&mut app, KeyCode::Enter);
     app.update(Msg::Problem("panne".into()));
-    keys(&mut app, "32j");
+    keys(&mut app, "j");
     assert_eq!(notice(&app), "panne");
     press(&mut app, KeyCode::Esc);
-    assert!(app.notice.is_none());
+    assert!(app.journal.toasts.is_empty() && app.detail().is_some());
+    // It was seen.
+    assert_eq!(app.journal.missed, 0);
+    // An information is not in the way.
+    app.update(Msg::Info("ok".into()));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.detail().is_none());
+}
+
+#[test]
+fn messages_wait_behind_a_window_and_stay_in_the_journal() {
+    let mut app = app();
+    keys(&mut app, "?");
+    app.update(Msg::Problem("panne".into()));
+    let wait = |app: &mut App| (0..200).for_each(|_| drop(app.update(Msg::Tick)));
+    wait(&mut app);
+    assert!(!app.shows_toasts());
+    press(&mut app, KeyCode::Esc);
+    assert!(app.shows_toasts());
+    wait(&mut app);
+    assert!(!app.shows_toasts());
+    assert_eq!(app.journal.missed, 1);
+    keys(&mut app, "J");
+    assert_eq!((&app.modal, app.journal.missed), (&journal(0), 0));
+    assert_eq!(app.journal.entries.len(), 1);
+    keys(&mut app, "J");
+    assert!(app.modal.is_none());
+    app.update(Msg::Click(Hit::Journal));
+    assert!(app.modal.is_some());
 }
 
 #[test]
@@ -603,7 +660,10 @@ fn the_first_launch_explains_the_folder_and_can_add_one() {
         ..Setup::default()
     });
     assert_eq!(app.modal, Some(Modal::Welcome));
-    assert_eq!(keys(&mut app, "a"), [Effect::SaveSettings]);
+    assert_eq!(
+        keys(&mut app, "a"),
+        [Effect::SaveSettings, Effect::ListFolder("/ici".into())]
+    );
     assert_eq!(
         press(&mut app, KeyCode::Enter),
         [Effect::CheckFolder("/ici".into())]
@@ -612,10 +672,7 @@ fn the_first_launch_explains_the_folder_and_can_add_one() {
         path: "/ici".into(),
         exists: false,
     });
-    assert!(matches!(
-        &app.modal,
-        Some(Modal::AddFolder { error: Some(_), .. })
-    ));
+    assert!(matches!(&app.modal, Some(Modal::AddFolder(p)) if p.error.is_some()));
     let effects = app.update(Msg::FolderChecked {
         path: "/ici".into(),
         exists: true,
@@ -635,14 +692,13 @@ fn the_library_shrinking_keeps_selections_valid() {
         .to_vec();
     app.update(Msg::Scanned(Library {
         animes,
-        loose: vec!["/x.mkv".into()],
+        loose: vec!["/videos/x.mkv".into()],
     }));
     keys(&mut app, "3");
     press(&mut app, KeyCode::End);
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.loose, Some(0));
+    assert_eq!(app.library_selected, 3);
     app.update(library(vec![local("A", "S1", &[(1, "vostfr")])]));
-    assert_eq!((app.loose, app.library_selected), (None, 0));
+    assert_eq!(app.library_selected, 0);
     press(&mut app, KeyCode::Enter);
     app.update(library(vec![]));
     assert!(app.detail().is_none());
@@ -788,7 +844,11 @@ fn the_folder_keeps_its_name_when_the_anime_is_reopened() {
         name: "Re:Zero, Pokémon".into(),
         slug: "naruto".into(),
     }]);
-    app.update(Msg::Searched { seq, result });
+    app.update(Msg::Searched {
+        seq,
+        site: Site::AnimeSama,
+        result,
+    });
     press(&mut app, KeyCode::Enter);
     seasons(&mut app, vec![info("saison1", "Saga 1")]);
     app.update(Msg::Langs {
@@ -841,7 +901,7 @@ fn local_files_in_two_languages_can_both_be_reached() {
     keys(&mut app, "l");
     let effects = press(&mut app, KeyCode::Enter);
     assert!(
-        matches!(&effects[..], [Effect::Play { target, .. }] if target.ends_with("1-vf.mkv")),
+        matches!(&effects[..], [Effect::Play { media: Media::File(path), .. }] if path.ends_with("1-vf.mkv")),
         "{effects:?}"
     );
 
@@ -853,7 +913,7 @@ fn local_files_in_two_languages_can_both_be_reached() {
     keys(&mut app, "l");
     let effects = press(&mut app, KeyCode::Enter);
     assert!(
-        matches!(&effects[..], [Effect::Play { target, .. }] if target.ends_with("1-vf.mkv")),
+        matches!(&effects[..], [Effect::Play { media: Media::File(path), .. }] if path.ends_with("1-vf.mkv")),
         "{effects:?}"
     );
     keys(&mut app, "l");
@@ -870,11 +930,73 @@ fn enter_does_not_open_the_results_of_the_previous_search() {
     for _ in 0..3 {
         app.update(Msg::Tick);
     }
-    assert!(app.search.loading);
+    assert_eq!(app.search.waiting, Site::ALL);
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     press(&mut app, KeyCode::Esc);
     assert!(press(&mut app, KeyCode::Enter).is_empty());
     assert!(app.detail().is_none());
+}
+
+fn voir_anime(path: &str, name: &str) -> AnimeResult {
+    AnimeResult {
+        name: name.into(),
+        slug: format!("voiranime:{path}"),
+    }
+}
+
+/// Start a search; the answers are then given one by one.
+fn searching(app: &mut App) -> impl Fn(&mut App, Site, Result<Vec<AnimeResult>, String>) + use<> {
+    keys(app, "/naruto");
+    let effects = press(app, KeyCode::Enter);
+    let [Effect::Search { seq, .. }] = effects[..] else {
+        panic!("{effects:?}")
+    };
+    move |app, site, result| {
+        app.update(Msg::Searched { seq, site, result });
+    }
+}
+
+#[test]
+fn each_site_adds_its_results_when_it_answers() {
+    let mut app = app();
+    let answer = searching(&mut app);
+    answer(&mut app, Site::AnimeSama, Ok(vec![anime("a"), anime("b")]));
+    assert_eq!(app.search.lines.len(), 2);
+    assert_eq!(app.search.waiting, [Site::VoirAnime]);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Down);
+    answer(&mut app, Site::VoirAnime, Ok(vec![voir_anime("c", "c")]));
+    assert!(app.search.waiting.is_empty());
+    let names: Vec<_> = app.search.results.iter().map(|a| &*a.name).collect();
+    assert_eq!(names, ["c", "a", "b"]);
+    // The selection stays on the same anime.
+    let effects = press(&mut app, KeyCode::Enter);
+    assert_eq!(effects, [Effect::LoadSeasons(anime("b"))]);
+}
+
+#[test]
+fn a_dead_site_does_not_hide_the_other_one() {
+    let mut app = app();
+    let answer = searching(&mut app);
+    answer(&mut app, Site::AnimeSama, Ok(vec![anime("a")]));
+    press(&mut app, KeyCode::Esc);
+    let answer = searching(&mut app);
+    answer(&mut app, Site::VoirAnime, Err("403".into()));
+    assert_eq!(app.search.lines.len(), 1, "the other site may still answer");
+    answer(&mut app, Site::AnimeSama, Ok(vec![anime("b"), anime("c")]));
+    assert_eq!(app.search.lines.len(), 2);
+    assert_eq!(app.search.errors.len(), 1);
+}
+
+#[test]
+fn the_same_anime_on_the_other_site_gets_a_readable_folder() {
+    let mut app = app();
+    app.links.link("Naruto", "naruto", &[]);
+    let answer = searching(&mut app);
+    let found = vec![voir_anime("anime/naruto", "Naruto")];
+    answer(&mut app, Site::VoirAnime, Ok(found));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.detail().unwrap().folder, "Naruto (voiranime)");
 }
 
 #[test]
@@ -892,7 +1014,97 @@ fn a_relative_folder_is_added_with_its_full_path() {
         current_dir: "/home/moi".into(),
         ..Setup::default()
     });
-    keys(&mut app, "3avideos");
+    app.browse("/home/moi".into());
+    keys(&mut app, "/");
+    press(&mut app, KeyCode::Backspace);
+    keys(&mut app, "videos");
     let effects = press(&mut app, KeyCode::Enter);
     assert_eq!(effects, [Effect::CheckFolder("/home/moi/videos".into())]);
+}
+
+fn journal(selected: usize) -> Option<Modal> {
+    Some(Modal::Journal {
+        selected,
+        scroll: 0,
+    })
+}
+
+fn logged(app: &App) -> Vec<&str> {
+    app.journal.entries.iter().map(|e| &*e.text).collect()
+}
+
+/// An open journal with these messages, the latest one first.
+fn with_journal(messages: &[&str]) -> App {
+    let mut app = app();
+    for message in messages.iter().rev() {
+        app.update(Msg::Problem(message.to_string()));
+    }
+    keys(&mut app, "J");
+    app
+}
+
+#[test]
+fn one_message_can_be_removed_from_the_journal() {
+    let mut app = with_journal(&["a", "b", "c"]);
+    press(&mut app, KeyCode::Down);
+    keys(&mut app, "x");
+    assert_eq!((logged(&app), &app.modal), (vec!["a", "c"], &journal(1)));
+    press(&mut app, KeyCode::Delete);
+    // The selection stays inside the list.
+    assert_eq!((logged(&app), &app.modal), (vec!["a"], &journal(0)));
+    keys(&mut app, "xx");
+    assert_eq!((logged(&app), &app.modal), (vec![], &journal(0)));
+}
+
+#[test]
+fn the_journal_can_be_emptied() {
+    let mut app = with_journal(&["a", "b"]);
+    app.update(Msg::Problem("pendant".into()));
+    keys(&mut app, "X");
+    assert_eq!((logged(&app), &app.modal), (vec![], &journal(0)));
+    press(&mut app, KeyCode::Esc);
+    // Nothing comes back on the screen.
+    assert!(!app.shows_toasts() && app.journal.missed == 0);
+}
+
+#[test]
+fn a_new_message_does_not_move_the_selected_one() {
+    let mut app = with_journal(&["a", "b"]);
+    press(&mut app, KeyCode::Down);
+    app.update(Msg::Problem("nouveau".into()));
+    app.update(Msg::Problem("nouveau".into()));
+    keys(&mut app, "x");
+    assert_eq!(logged(&app), ["nouveau", "a"]);
+    // The removed message was still waiting to be shown.
+    let mut app = with_journal(&["a"]);
+    app.update(Msg::Problem("nouveau".into()));
+    press(&mut app, KeyCode::Up);
+    keys(&mut app, "x");
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.shows_toasts());
+}
+
+#[test]
+fn a_tall_message_is_read_before_going_to_the_next_one() {
+    let mut app = with_journal(&["long", "b"]);
+    app.scroll_max = 2;
+    for _ in 0..2 {
+        press(&mut app, KeyCode::Down);
+    }
+    let read = Some(Modal::Journal {
+        selected: 0,
+        scroll: 2,
+    });
+    assert_eq!(app.modal, read);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.modal, journal(1));
+}
+
+#[test]
+fn a_click_selects_a_message() {
+    let mut app = with_journal(&["a", "b", "c"]);
+    for _ in 0..2 {
+        app.update(Msg::Click(Hit::Row(2)));
+        assert_eq!(app.modal, journal(2));
+    }
 }

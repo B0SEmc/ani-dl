@@ -1,6 +1,8 @@
 mod about;
 mod look;
+mod picker;
 mod tmdb;
+mod tree;
 
 use super::motion::Motion;
 use super::*;
@@ -9,7 +11,7 @@ use crate::downloads::{Outcome, Queue, Request, Status, Transfer};
 use crate::library::{Library, LocalAnime, LocalEpisode, LocalSeason};
 use crate::progress::EpisodeKey;
 use crate::settings::Settings;
-use crate::sources::{AnimeResult, Episode, LangProbe, SeasonInfo};
+use crate::sources::{AnimeResult, Episode, LangProbe, SeasonInfo, Site, Video};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::KeyCode;
@@ -61,7 +63,7 @@ fn app() -> App {
                 number,
             },
             lang: "vostfr".into(),
-            url: "u".into(),
+            video: Video::default(),
             dir: "/d".into(),
         });
     }
@@ -84,18 +86,19 @@ fn app() -> App {
         queue,
         ..Setup::default()
     });
-    press(&mut app, "o");
+    press(&mut app, "o1");
     let transfer = Transfer {
         received: 62,
         total: Some(100),
         speed: Some(4_100_000.0),
         eta: Some(80),
+        ..Transfer::default()
     };
     app.update(Msg::Transfer { id: 2, transfer });
     let episode = LocalEpisode {
         number: 2,
         lang: "vostfr".into(),
-        path: "/videos/x.mkv".into(),
+        path: "/videos/Frieren/S1/Frieren S1E02.mkv".into(),
     };
     let frieren = LocalAnime {
         name: "Frieren".into(),
@@ -118,6 +121,7 @@ fn with_detail(result: Result<Vec<Episode>, String>) -> App {
     let slug = || "frieren".to_string();
     app.update(Msg::Searched {
         seq: 1,
+        site: Site::AnimeSama,
         result: Ok(vec![AnimeResult {
             name: "Frieren".into(),
             slug: slug(),
@@ -173,7 +177,7 @@ fn every_tab_shows_its_content() {
     press(&mut app, "3");
     assert_shows(
         &screen(&app, 100, 30),
-        &["Non classés (1)", "S1 : 1 vidéo(s)", "/videos"],
+        &["+ Frieren  0/1 vus", "· vacances.mp4", "/videos"],
     );
     press(&mut app, "4");
     let shown = screen(&app, 100, 30);
@@ -194,15 +198,31 @@ fn every_tab_shows_its_content() {
 
 #[test]
 fn the_detail_shows_seasons_languages_and_episodes() {
-    let url = |host: &str| format!("https://{host}/1");
+    let video = |host: &str| Video {
+        players: vec![format!("https://{host}/1")],
+        links: vec![],
+        page: None,
+    };
     let list = vec![
         Episode {
             number: 1,
-            url: url("sendvid.com"),
+            label: None,
+            video: video("sendvid.com"),
         },
         Episode {
             number: 3,
-            url: url("vidmoly.to"),
+            label: None,
+            video: video("exemple.org"),
+        },
+        Episode {
+            number: 9001,
+            label: Some("OAV".into()),
+            video: video("sendvid.com"),
+        },
+        Episode {
+            number: 9002,
+            label: Some("12.5".into()),
+            video: video("sendvid.com"),
         },
     ];
     let shown = screen(&with_detail(Ok(list)), 100, 30);
@@ -216,6 +236,8 @@ fn the_detail_shows_seasons_languages_and_episodes() {
             "sur le disque (VOSTFR)",
             "Épisode 3",
             "navigateur seulement",
+            "· OAV ",
+            "Épisode 12.5",
         ],
     );
 }
@@ -231,17 +253,82 @@ fn a_blocked_source_is_explained_next_to_local_episodes() {
 }
 
 #[test]
-fn windows_and_notices_are_readable() {
+fn a_message_is_framed_in_a_corner() {
     let mut app = app();
     app.update(Msg::Problem("mpv n'a pas pu démarrer".into()));
+    let shown = screen(&app, 80, 24);
     assert_shows(
-        &screen(&app, 80, 24),
-        &["✗ mpv n'a pas pu démarrer  (Échap pour fermer)"],
+        &shown,
+        &[
+            "╭ ✗ erreur ─",
+            "│ mpv n'a pas pu démarrer",
+            "Échap fermer ╯",
+        ],
     );
+    // The keys of the screen are still there.
+    assert!(shown.lines().last().unwrap().contains("? aide"), "{shown}");
+    app.update(Msg::Info("Vidéo mise à la corbeille".into()));
+    let shown = screen(&app, 80, 24);
+    assert_shows(
+        &shown,
+        &["✗ erreur", "╭ • info ─", "│ Vidéo mise à la corbeille"],
+    );
+}
+
+#[test]
+fn a_long_error_is_cut_on_screen_and_complete_in_the_journal() {
+    let mut app = app();
+    let path = format!("/{}", "tres-long-dossier/".repeat(12));
+    app.update(Msg::Problem(format!(
+        "a.json est illisible : {path}\nCause : FIN"
+    )));
+    for width in [45, 80, 120] {
+        let shown = screen(&app, width, 24);
+        assert_shows(
+            &shown,
+            &["✗ erreur", "a.json est illisible", "…", "J tout lire"],
+        );
+        assert!(!shown.contains("FIN"), "{shown}");
+    }
+    press(&mut app, "J");
+    for width in [45, 80, 120] {
+        assert_shows(
+            &screen(&app, width, 24),
+            &["journal", "a.json", "Cause : FIN"],
+        );
+    }
+}
+
+#[test]
+fn the_journal_can_be_scrolled_and_missed_errors_are_announced() {
+    let (mut journal, _) = App::new(Setup {
+        settings: Some(Settings::default()),
+        ..Setup::default()
+    });
+    press(&mut journal, "J");
+    assert_shows(&screen(&journal, 80, 24), &["Rien à signaler"]);
+    press(&mut journal, "J");
+    for i in 0..40 {
+        journal.update(Msg::Problem(format!("panne {i}")));
+    }
+    assert_shows(&screen(&journal, 80, 24), &["✗ 37 erreurs · J journal"]);
+    press(&mut journal, "J");
+    let shown = screen(&journal, 80, 24);
+    assert!(
+        shown.contains("panne 39") && !shown.contains("panne 0"),
+        "{shown}"
+    );
+    journal.update(Msg::Key(KeyCode::End.into()));
+    assert_shows(&screen(&journal, 80, 24), &["panne 0"]);
+}
+
+#[test]
+fn the_help_is_readable() {
+    let mut app = app();
     press(&mut app, "?");
     assert_shows(
         &screen(&app, 80, 24),
-        &["Fiche d'un anime", "ani-dl doctor"],
+        &["Fiche d'un anime", "journal des messages", "ani-dl doctor"],
     );
 }
 
@@ -250,14 +337,15 @@ fn the_deletion_window_names_the_file() {
     let mut app = app();
     press(&mut app, "\nD");
     let shown = screen(&app, 80, 24);
-    assert_shows(&shown, &["/videos/x.mkv", "corbeille", "o oui"]);
+    assert_shows(&shown, &["Frieren S1E02.mkv", "corbeille", "o oui"]);
     assert!(!shown.contains("télécharger"), "useless keys in:\n{shown}");
 }
 
 #[test]
 fn no_size_breaks_the_drawing() {
     let mut app = with_detail(Ok(vec![]));
-    for keys in ["", "1", "3", "4", "2", "?"] {
+    app.update(Msg::Problem("a ".repeat(200)));
+    for keys in ["", "1", "3", "4", "2", "?", "?J"] {
         press(&mut app, keys);
         for (width, height) in [
             (1, 1),
@@ -303,14 +391,17 @@ fn a_long_title_keeps_its_episode_and_the_cause_is_readable() {
 #[test]
 fn a_long_error_stays_complete_next_to_local_episodes() {
     let (mut app, _) = App::new(Setup {
-        settings: Some(Settings::default()),
+        settings: Some(Settings {
+            download_dir: "/videos".into(),
+            ..Settings::default()
+        }),
         ..Setup::default()
     });
     app.links.link("Frieren", "frieren", &[]);
     let episode = LocalEpisode {
         number: 1,
         lang: "vostfr".into(),
-        path: "/x".into(),
+        path: "/videos/Frieren/S1/Frieren S1E01.mkv".into(),
     };
     app.update(Msg::Scanned(Library {
         animes: vec![LocalAnime {
@@ -341,4 +432,52 @@ fn a_long_error_stays_complete_next_to_local_episodes() {
     );
     let line = shown.lines().find(|l| l.contains("a.tv")).unwrap();
     assert!(!line.contains("b.xyz"), "line breaks are lost:\n{shown}");
+}
+
+#[test]
+fn the_way_to_the_journal_is_always_on_screen() {
+    let mut app = app();
+    for width in [40, 80, 120] {
+        for keys in ["1", "2", "3", "4"] {
+            press(&mut app, keys);
+            app.update(Msg::Key(KeyCode::Esc.into()));
+            assert_shows(&screen(&app, width, 24), &["╰─ J journal ─"]);
+        }
+    }
+    // A letter would be typed in the field.
+    press(&mut app, "/");
+    assert_shows(&screen(&app, 80, 24), &["╰─ journal : Échap puis J ─"]);
+}
+
+#[test]
+fn the_journal_shows_the_selected_message_and_its_keys() {
+    let mut app = app();
+    for i in 0..30 {
+        app.update(Msg::Problem(format!("panne {i}\nCause {i}")));
+    }
+    press(&mut app, "J");
+    for width in [45, 80] {
+        let shown = screen(&app, width, 24);
+        assert_shows(&shown, &["✗ panne 29", "x supprimer", "X vider", "fermer"]);
+    }
+    for _ in 0..15 {
+        app.update(Msg::Key(KeyCode::Down.into()));
+    }
+    assert_shows(&screen(&app, 80, 24), &["✗ panne 14", "Cause 14"]);
+}
+
+#[test]
+fn a_paused_download_keeps_its_progress_on_screen() {
+    let mut app = app();
+    press(&mut app, "4");
+    assert_shows(&screen(&app, 100, 30), &["p pause"]);
+    press(&mut app, "p");
+    let shown = screen(&app, 100, 30);
+    assert_shows(&shown, &["EN PAUSE", "62%  en pause", "p reprendre"]);
+    assert!(!shown.contains("4,1 Mo/s"), "{shown}");
+    app.update(Msg::DownloadEnded {
+        id: 2,
+        outcome: Outcome::Cancelled,
+    });
+    assert_shows(&screen(&app, 80, 24), &["EN PAUSE", "62%  en pause"]);
 }

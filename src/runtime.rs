@@ -1,17 +1,21 @@
 //! The event loop: draws the state, carries out the effects in the
 //! background, and sends their results back as messages.
 
-use crate::app::{App, Candidate, Effect, Msg, Setup, Side, Start};
+use crate::app::{App, Candidate, Effect, Media, Msg, Setup, Side, Start};
 use crate::downloads::{self, Download, Outcome};
+use crate::folders;
+use crate::hosts;
 use crate::library;
 use crate::matching;
-use crate::player;
+use crate::player::{self, Target};
 use crate::posters::{self, Posters};
 use crate::process::CancelToken;
 use crate::progress::{EpisodeKey, Progress};
 use crate::settings::{self, Settings};
-use crate::sources::Source;
 use crate::sources::anime_sama::AnimeSama;
+use crate::sources::catalog::Catalog;
+use crate::sources::voir_anime::{self, VoirAnime};
+use crate::sources::{Site, Source};
 use crate::tmdb::{Client, Token};
 use crate::ui::{self, Depth, FAST, Hits, Stage, Theme};
 use crate::{config, store};
@@ -31,9 +35,9 @@ use std::io::Write;
 use std::io::stdout;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,7 +63,7 @@ struct Paths {
 struct Runtime {
     paths: Paths,
     sender: Sender<Msg>,
-    source: Arc<Mutex<Option<Arc<AnimeSama>>>>,
+    catalog: Arc<Catalog>,
     downloads: HashMap<u64, CancelToken>,
     player: Option<CancelToken>,
     /// Held as long as this instance manages the downloads.
@@ -139,8 +143,8 @@ pub fn run(start: Start) -> Result<()> {
     let (sender, receiver) = mpsc::channel();
     let mut runtime = Runtime {
         paths,
+        catalog: Arc::new(connect_catalog(sender.clone())),
         sender,
-        source: Arc::default(),
         downloads: HashMap::new(),
         player: None,
         lock,
@@ -287,6 +291,9 @@ impl Runtime {
                 animated = next.is_some();
             }
 
+            if app.shows_toasts() && ticks == 0 {
+                (ticks, next_tick) = (1, Instant::now() + TICK);
+            }
             let tick = (ticks > 0).then_some(next_tick);
             let wake = next_draw.into_iter().chain(tick).min();
             let wait = wake.map_or(IDLE, |at| at.saturating_duration_since(Instant::now()));
@@ -392,20 +399,17 @@ impl Runtime {
         });
     }
 
-    /// Ask the source something, finding a working mirror first if needed.
+    /// Ask the sites something, finding their address first if needed.
     fn ask<T: 'static>(
         &self,
-        question: impl FnOnce(&dyn Source) -> Result<T> + Send + 'static,
+        question: impl FnOnce(&Catalog) -> Result<T> + Send + 'static,
         answer: impl Fn(Result<T, String>) -> Msg + Clone + Send + 'static,
     ) {
-        let source = self.source.clone();
+        let catalog = self.catalog.clone();
         let failed = answer.clone();
         self.spawn(
             move |error| failed(Err(error)),
-            move |sender| {
-                let result = connect(&source, sender).and_then(|source| question(&*source));
-                answer(result.map_err(|e| format!("{e:#}")))
-            },
+            move |_| answer(question(&catalog).map_err(|e| format!("{e:#}"))),
         );
     }
 
@@ -432,15 +436,18 @@ impl Runtime {
         match effect {
             Effect::Quit => {}
             Effect::Search { seq, query } => {
-                self.ask(
-                    move |s| s.search(&query),
-                    move |result| Msg::Searched { seq, result },
-                );
+                for site in Site::ALL {
+                    let query = query.clone();
+                    self.ask(
+                        move |c| c.site(site)?.search(&query),
+                        move |result| Msg::Searched { seq, site, result },
+                    );
+                }
             }
             Effect::LoadSeasons(anime) => {
                 let slug = anime.slug.clone();
                 self.ask(
-                    move |s| s.get_seasons(&anime),
+                    move |c| c.site(anime.site())?.get_seasons(&anime),
                     move |result| Msg::Seasons {
                         slug: slug.clone(),
                         result,
@@ -450,7 +457,7 @@ impl Runtime {
             Effect::ProbeLangs { anime, season } => {
                 let (slug, id) = (anime.slug.clone(), season.id.clone());
                 self.ask(
-                    move |s| s.probe_langs(&anime, &season),
+                    move |c| c.site(anime.site())?.probe_langs(&anime, &season),
                     move |result| Msg::Langs {
                         slug: slug.clone(),
                         season: id.clone(),
@@ -465,7 +472,10 @@ impl Runtime {
             } => {
                 let (slug, id, language) = (anime.slug.clone(), season.clone(), lang.clone());
                 self.ask(
-                    move |s| s.get_episodes(&anime, &season, &lang),
+                    move |c| {
+                        let site = c.site(anime.site())?;
+                        site.get_episodes(&anime, &season, &lang)
+                    },
                     move |result| Msg::Episodes {
                         slug: slug.clone(),
                         season: id.clone(),
@@ -477,8 +487,13 @@ impl Runtime {
             Effect::Scan(dirs) => {
                 self.spawn(Msg::Problem, move |_| Msg::Scanned(library::scan(&dirs)))
             }
-            Effect::Play { target, key, start } => self.play(target, key, start),
-            Effect::Download(download) => self.download(download),
+            Effect::Play {
+                media,
+                title,
+                key,
+                start,
+            } => self.play(media, title, key, start),
+            Effect::Download(download) => self.download(*download),
             Effect::CancelDownload(id) => {
                 if let Some(cancel) = self.downloads.get(&id) {
                     cancel.cancel();
@@ -486,11 +501,11 @@ impl Runtime {
             }
             Effect::Open(target) => self.spawn(Msg::Problem, move |_| open_target(&target)),
             Effect::OpenPage { anime, season } => self.ask(
-                move |source| {
+                move |catalog| {
                     let season = season
                         .as_ref()
                         .map(|(id, lang)| (id.as_str(), lang.as_str()));
-                    Ok(source.page(&anime, season))
+                    Ok(catalog.site(anime.site())?.page(&anime, season))
                 },
                 |page| match page {
                     Ok(url) => open_target(&url),
@@ -504,6 +519,18 @@ impl Runtime {
             Effect::CheckFolder(path) => {
                 self.spawn(Msg::Problem, move |_| Msg::FolderChecked {
                     exists: path.is_dir(),
+                    path,
+                });
+            }
+            Effect::ListFolder(path) => {
+                self.spawn(Msg::Problem, move |_| Msg::FolderListed {
+                    result: folders::list(&path),
+                    path,
+                });
+            }
+            Effect::CreateFolder(path) => {
+                self.spawn(Msg::Problem, move |_| Msg::FolderCreated {
+                    result: folders::create(&path),
                     path,
                 });
             }
@@ -602,12 +629,12 @@ impl Runtime {
             Effect::FindSource(title) => {
                 let (id, client) = (title.id, self.tmdb.clone());
                 self.ask(
-                    move |source| {
+                    move |catalog| {
                         // Without the sheet, the main names may be enough.
                         let sheet = client.as_ref().and_then(|client| client.sheet(id).ok());
                         let names =
                             sheet.map_or(vec![title.name, title.original_name], |s| s.names);
-                        let mut found = matching::find_on_source(source, &names)?;
+                        let mut found = matching::find(catalog, &names)?;
                         if let Some(anime) = &found.exact {
                             let namesake = client.map(|c| c.has_namesake(&anime.name, id));
                             if !matches!(namesake, Some(Ok(false))) {
@@ -624,8 +651,8 @@ impl Runtime {
                 side: Side::Source,
                 query,
             } => self.ask(
-                move |source| {
-                    let found = source.search(&query)?;
+                move |catalog| {
+                    let found = catalog.search(&query)?;
                     Ok(found.into_iter().map(Candidate::Source).collect())
                 },
                 move |result| Msg::Picked { seq, result },
@@ -691,7 +718,7 @@ impl Runtime {
         }
     }
 
-    fn play(&mut self, target: String, key: EpisodeKey, start: f64) {
+    fn play(&mut self, media: Media, title: String, key: EpisodeKey, start: f64) {
         let cancel = CancelToken::default();
         self.player = Some(cancel.clone());
         self.spawn(
@@ -704,8 +731,23 @@ impl Runtime {
                         duration,
                     });
                 };
-                let result = player::play(Path::new("mpv"), &target, start, follow, &cancel);
-                Msg::Played(result.map_err(|e| format!("{e:#}")))
+                let target = match media {
+                    Media::File(path) => Ok(Target::file(&path)),
+                    Media::Online(video) => {
+                        let inform = |text| {
+                            let _ = sender.send(Msg::Info(text));
+                        };
+                        inform("Recherche du meilleur lecteur…".into());
+                        let stream = hosts::best_stream(Path::new("yt-dlp"), &video, &cancel);
+                        if let Ok(stream) = &stream {
+                            let quality = stream.height.map(|height| format!(" en {height}p"));
+                            inform(format!("Lecture{}", quality.unwrap_or_default()));
+                        }
+                        stream.map(|stream| Target::stream(&stream, &title))
+                    }
+                };
+                let play = |target| player::play(Path::new("mpv"), &target, start, follow, &cancel);
+                Msg::Played(target.and_then(play).map_err(|e| format!("{e:#}")))
             },
         );
     }
@@ -761,22 +803,23 @@ impl Runtime {
     }
 }
 
-fn connect(cell: &Mutex<Option<Arc<AnimeSama>>>, sender: &Sender<Msg>) -> Result<Arc<AnimeSama>> {
-    let mut cell = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(source) = &*cell {
-        return Ok(source.clone());
-    }
-    let mirror = config::resolve_base_url()?;
-    if mirror.skipped > 0 {
-        let text = format!(
-            "Source : {} ({} miroir(s) ignoré(s), détails avec « ani-dl doctor »)",
-            mirror.url, mirror.skipped
-        );
-        let _ = sender.send(Msg::Info(text));
-    }
-    let source = Arc::new(AnimeSama::new(mirror.url));
-    *cell = Some(source.clone());
-    Ok(source)
+fn connect_catalog(sender: Sender<Msg>) -> Catalog {
+    let voir_anime = || {
+        let site = VoirAnime::new(voir_anime::find_domain()?)?;
+        Ok(Arc::new(site) as Arc<dyn Source>)
+    };
+    let anime_sama = move || {
+        let mirror = config::resolve_base_url()?;
+        if mirror.skipped > 0 {
+            let text = format!(
+                "anime-sama : {} ({} miroir(s) ignoré(s), détails avec « ani-dl doctor »)",
+                mirror.url, mirror.skipped
+            );
+            let _ = sender.send(Msg::Info(text));
+        }
+        Ok(Arc::new(AnimeSama::new(mirror.url)) as Arc<dyn Source>)
+    };
+    Catalog::new(voir_anime, anime_sama)
 }
 
 fn open_target(target: &str) -> Msg {

@@ -42,7 +42,8 @@ fn stream(app: &mut App, at: f64) -> EpisodeKey {
 fn episodes(app: &mut App) -> Effects {
     let episode = |number| Episode {
         number,
-        url: format!("{PLAYABLE}{number}"),
+        label: None,
+        video: video(&format!("{PLAYABLE}{number}")),
     };
     app.update(Msg::Episodes {
         slug: "naruto".into(),
@@ -100,7 +101,8 @@ fn a_started_file_is_resumed_from_the_home_tab() {
     assert_eq!(
         effects,
         [Effect::Play {
-            target: "/videos/Frieren/S1/2-vostfr.mkv".into(),
+            media: Media::File("/videos/Frieren/S1/2-vostfr.mkv".into()),
+            title: "2-vostfr".into(),
             key: two.clone(),
             start: 495.0,
         }]
@@ -122,7 +124,8 @@ fn a_streamed_episode_is_asked_again_to_the_source() {
     assert_eq!(
         effects,
         [Effect::Play {
-            target: format!("ytdl://{PLAYABLE}1"),
+            media: Media::Online(video(&format!("{PLAYABLE}1"))),
+            title: "Naruto S1E01".into(),
             key,
             start: 295.0,
         }]
@@ -141,7 +144,7 @@ fn continue_resumes_the_last_episode_at_startup() {
         start: Start::Continue,
         ..Setup::default()
     });
-    assert!(app.notice.unwrap().text.contains("Rien à reprendre"));
+    assert!(notice(&app).contains("Rien à reprendre"));
 }
 
 #[test]
@@ -294,7 +297,7 @@ fn answering_about_downloads_does_not_stop_continue() {
             title: "x".into(),
             key: key("x", "s", 1),
             lang: "vf".into(),
-            url: "u".into(),
+            video: video("u"),
             dir: "/d".into(),
         });
         let mut app = app_with(Setup {
@@ -306,7 +309,7 @@ fn answering_about_downloads_does_not_stop_continue() {
         });
         assert_eq!(app.modal, Some(Modal::ResumeDownloads));
         keys(&mut app, answer);
-        assert!(plays(&answers(&mut app)), "{:?}", app.notice);
+        assert!(plays(&answers(&mut app)), "{:?}", app.journal);
     }
 }
 
@@ -321,10 +324,10 @@ fn another_language_on_the_disk_does_not_replace_the_streamed_one() {
     app.update(Msg::Click(Hit::Tab(Tab::Home)));
     // The source has already sent its list.
     let effects = press(&mut app, KeyCode::Enter);
-    let [Effect::Play { target, .. }] = &effects[..] else {
+    let [Effect::Play { media, .. }] = &effects[..] else {
         panic!("{effects:?}")
     };
-    assert!(target.contains(PLAYABLE), "{target}");
+    assert!(matches!(media, Media::Online(_)), "{media:?}");
 }
 
 #[test]
@@ -346,7 +349,7 @@ fn a_file_is_played_even_when_asked_before_the_scan() {
         ..Setup::default()
     });
     assert_eq!(press(&mut app, KeyCode::Enter), []);
-    assert!(app.notice.is_some());
+    assert!(app.shows_toasts());
     assert!(plays(&app.update(file())));
 }
 

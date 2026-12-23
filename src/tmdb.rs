@@ -1,6 +1,6 @@
 //! Information about animes, from The Movie Database (TMDB).
 
-use crate::naming::normalize_title;
+use crate::naming::{normalize_title, season_title};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{Days, NaiveDate};
 use reqwest::StatusCode;
@@ -22,7 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: u32 = 3;
 const LONGEST_WAIT: u64 = 10;
 /// Titles whose other names are checked when none is identical.
-const CHECKED: usize = 3;
+pub const CHECKED: usize = 3;
 /// A series is trending if an episode aired during these days.
 const TRENDING_DAYS: u64 = 90;
 
@@ -244,32 +244,41 @@ impl Client {
 
     /// The only anime with this name, if there is no doubt.
     pub fn identify(&self, name: &str) -> Result<Option<Sheet>> {
+        let mut found = self.named(name, false)?;
+        // All the seasons of a series are together.
+        if let Some((series, _)) = season_title(name).filter(|_| found.is_empty()) {
+            found = self.named(series, true)?;
+        }
+        match (found.pop(), found.is_empty()) {
+            (Some((_, Some(sheet))), true) => Ok(Some(sheet)),
+            (Some((id, None)), true) => self.sheet(id).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Titles with this name, among the first results. With their sheet, if it
+    /// had to be read.
+    fn named(&self, name: &str, series: bool) -> Result<Vec<(Id, Option<Sheet>)>> {
         let wanted = normalize_title(name);
         if wanted.is_empty() {
-            return Ok(None);
+            return Ok(vec![]);
         }
-        let titles = self.search(name)?;
-        let same: Vec<_> = titles
-            .iter()
-            .filter(|title| title.is_named(&wanted))
-            .collect();
-        match same[..] {
-            [title] => return self.sheet(title.id).map(Some),
-            [] => {}
-            _ => return Ok(None),
+        let mut titles = self.search(name)?;
+        titles.retain(|title| !series || title.id.kind == Kind::Tv);
+        let same = titles.iter().filter(|title| title.is_named(&wanted));
+        let same: Vec<_> = same.map(|title| (title.id, None)).collect();
+        if !same.is_empty() {
+            return Ok(same);
         }
         let mut found = Vec::new();
         for title in titles.iter().take(CHECKED) {
             let sheet = self.sheet(title.id)?;
-            if sheet
-                .names
-                .iter()
-                .any(|name| normalize_title(name) == wanted)
-            {
-                found.push(sheet);
+            let mut names = sheet.names.iter();
+            if names.any(|name| normalize_title(name) == wanted) {
+                found.push((title.id, Some(sheet)));
             }
         }
-        Ok(found.pop().filter(|_| found.is_empty()))
+        Ok(found)
     }
 
     /// Does another title have this name?
@@ -533,6 +542,34 @@ mod tests {
         let sheet = client.identify("Shingeki No Kyojin").unwrap();
         assert_eq!(sheet.unwrap().title.id.id, 7);
         assert_eq!(client.identify("Shingeki no Bahamut").unwrap(), None);
+    }
+
+    #[test]
+    fn a_season_is_identified_by_the_name_of_its_series() {
+        let (client, _) = client(|path| {
+            if path.starts_with("/3/search") {
+                return ok(
+                    r#"{"results":[{"media_type":"tv","id":7,"name":"L'Attaque des Titans","original_name":"進撃の巨人","genre_ids":[16]}]}"#,
+                );
+            }
+            ok(SHEET)
+        });
+        let found = |name| client.identify(name).unwrap().map(|s| s.title.id.id);
+        assert_eq!(found("Shingeki no Kyojin 3"), Some(7));
+        assert_eq!(found("L'attaque des titans II"), Some(7));
+        assert_eq!(found("Shingeki no Bahamut 2"), None);
+    }
+
+    #[test]
+    fn a_second_movie_is_not_identified_as_the_first_one() {
+        let (client, _) = client(|path| {
+            if path.starts_with("/3/movie") {
+                return ok(r#"{"id":1,"title":"Toy","original_title":"a"}"#);
+            }
+            ok(r#"{"results":[
+                {"media_type":"movie","id":1,"title":"Toy","original_title":"a","genre_ids":[16]}]}"#)
+        });
+        assert_eq!(client.identify("Toy 2").unwrap(), None);
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 mod about;
 mod empty;
+mod journal;
 mod logo;
 mod motion;
 mod panel;
+mod picker;
 mod sheet;
 mod theme;
 mod views;
@@ -40,22 +42,9 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
         return;
     }
 
-    let notice_text = app.notice.as_ref().map(|message| {
-        let (mark, style, suffix) = match message.error {
-            true => ("✗", theme.error(), "  (Échap pour fermer)"),
-            false => ("•", theme.second(), ""),
-        };
-        Paragraph::new(format!("{mark} {}{suffix}", message.text))
-            .style(style)
-            .wrap(Wrap { trim: true })
-    });
-    let notice_height = notice_text
-        .as_ref()
-        .map_or(0, |text| wrapped_height(text, area.width).min(4));
-    let [header, body, notice, footer] = Layout::vertical([
+    let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(notice_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -63,6 +52,7 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
     draw_header(frame, header, app, theme);
     let inner = draw_frame(frame, body, &place(app), theme);
     draw_version(frame, body, theme);
+    journal::draw_access(frame, body, app, theme);
     let wide_sheet = app.wide_sheet.filter(|_| app.info().is_some());
     if let Some(scroll) = wide_sheet {
         sheet::draw(frame, inner, app, theme, scroll);
@@ -76,11 +66,8 @@ pub fn draw(frame: &mut Frame, app: &App, theme: &Theme) {
             Tab::Downloads => views::downloads(frame, inner, app, theme),
         }
     }
-    if let Some(text) = notice_text {
-        frame.render_widget(text, notice);
-        if app.notice.as_ref().is_some_and(|notice| notice.error) {
-            theme.clickable(notice, Hit::Key(KeyCode::Esc));
-        }
+    if app.shows_toasts() {
+        journal::draw_toasts(frame, inner, &app.journal, theme);
     }
     match &app.modal {
         // The window shows its own keys.
@@ -106,7 +93,6 @@ fn place(app: &App) -> String {
     };
     match app.detail() {
         Some(detail) => format!("~/{tab}/{}", detail.title),
-        None if app.loose.is_some() => format!("~/{tab}/non classés"),
         None => format!("~/{tab}"),
     }
 }
@@ -140,6 +126,16 @@ fn draw_frame(frame: &mut Frame, area: Rect, title: &str, theme: &Theme) -> Rect
     }
     buffer.set_line(area.x + 2, area.y, &Line::from(spans), area.width - 4);
     inner
+}
+
+/// Room inside the main frame.
+fn inside(screen: Rect) -> Rect {
+    Rect {
+        x: screen.x + 1,
+        y: screen.y + 2,
+        width: screen.width.saturating_sub(2),
+        height: screen.height.saturating_sub(4),
+    }
 }
 
 /// Text in at most `width` columns.
@@ -237,7 +233,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if room > 3 {
         right.push(Span::styled(format!("{says} "), theme.dim()));
     }
-    let style = match app.notice.as_ref().is_some_and(|notice| notice.error) {
+    let style = match app.journal.shows_error() {
         true => theme.error(),
         false => theme.accent(),
     };
@@ -287,11 +283,15 @@ fn keys(app: &App) -> Keys {
             ("Échap", "quitter le champ"),
             ("Tab", "onglet"),
         ],
-        Tab::Library if app.loose.is_some() => &[
-            ("⏎", "lire"),
-            ("Échap", "retour"),
+        Tab::Library if !app.library.is_empty() => &[
+            ("⏎", "ouvrir"),
+            ("←→", "déplier"),
+            ("a", "ajouter"),
+            ("x", "retirer un dossier"),
             ("v", "vu"),
             ("D", "supprimer"),
+            ("r", "actualiser"),
+            ("/", "chercher"),
             ("?", "aide"),
         ],
         Tab::Library if !app.settings.library_dirs.is_empty() => &[
@@ -318,14 +318,31 @@ fn keys(app: &App) -> Keys {
             ("q", "quitter"),
             ("?", "aide"),
         ],
-        Tab::Downloads => &[
-            ("⏎", "lire"),
-            ("r", "réessayer"),
-            ("x", "annuler"),
-            ("o", "ouvrir le dossier"),
-            ("d", "retirer"),
-            ("?", "aide"),
-        ],
+        Tab::Downloads => match app.queue.sorted().get(app.download_index()) {
+            Some(download) if download.is_active() => match download.paused || download.held {
+                true => &[
+                    ("p", "reprendre"),
+                    ("x", "annuler"),
+                    ("o", "ouvrir le dossier"),
+                    ("↑↓", "choisir"),
+                    ("?", "aide"),
+                ],
+                false => &[
+                    ("p", "pause"),
+                    ("x", "annuler"),
+                    ("o", "ouvrir le dossier"),
+                    ("↑↓", "choisir"),
+                    ("?", "aide"),
+                ],
+            },
+            _ => &[
+                ("⏎", "lire"),
+                ("r", "réessayer"),
+                ("o", "ouvrir le dossier"),
+                ("d", "retirer"),
+                ("?", "aide"),
+            ],
+        },
         Tab::Home | Tab::Search => &[
             ("⏎", "ouvrir"),
             ("/", "chercher"),
@@ -347,6 +364,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         ("Tab", ..) => Some(KeyCode::Tab),
         ("Espace", ..) => Some(KeyCode::Char(' ')),
         ("←→", ..) => Some(KeyCode::Right),
+        ("←", ..) => Some(KeyCode::Left),
         ("↑↓", ..) => Some(KeyCode::Down),
         (_, Some(letter), None) => Some(KeyCode::Char(letter)),
         _ => None,
@@ -385,6 +403,7 @@ fn spinner(theme: &Theme) -> &'static str {
 }
 
 /// A list keeping the selected line visible. Only the visible lines are built.
+/// Gives the first one.
 fn draw_list(
     frame: &mut Frame,
     area: Rect,
@@ -392,7 +411,7 @@ fn draw_list(
     len: usize,
     selected: Option<usize>,
     line: impl Fn(usize) -> (Line<'static>, Option<Hit>),
-) {
+) -> usize {
     let height = usize::from(area.height);
     // With the first line that can be selected, show the titles above it.
     let first = selected.filter(|i| *i >= height || (0..*i).any(|i| line(i).1.is_some()));
@@ -431,6 +450,7 @@ fn draw_list(
             .set_symbol("┃")
             .set_style(theme.accent());
     }
+    offset
 }
 
 /// `━━━━━─────`, in neon.
@@ -440,6 +460,26 @@ fn bar(ratio: f64, width: usize, theme: &Theme) -> Vec<Span<'static>> {
         .map(|i| Span::styled("━", theme.neon(i as f32 / width as f32 / 2.0)))
         .collect();
     spans.push(Span::styled("─".repeat(width - full), theme.dim()));
+    spans
+}
+
+/// While a download gets ready: a light goes back and forth along its bar.
+fn waiting_bar(width: usize, room: usize, theme: &Theme) -> Vec<Span<'static>> {
+    const LIGHT: usize = 5;
+    let text = Span::raw(" préparation…");
+    if !theme.motion.awake || width + text.width() > room {
+        return vec![Span::raw(format!("{}{}", spinner(theme), text.content))];
+    }
+    let last = width - LIGHT;
+    let step = theme.motion.time as usize / 80 % (2 * last);
+    let start = step.min(2 * last - step);
+    let mut spans = vec![Span::styled("─".repeat(start), theme.dim())];
+    spans.extend((start..start + LIGHT).map(|i| {
+        let style = theme.neon(i as f32 / width as f32 / 2.0);
+        Span::styled("━", style)
+    }));
+    spans.push(Span::styled("─".repeat(last - start), theme.dim()));
+    spans.push(text);
     spans
 }
 

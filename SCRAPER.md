@@ -28,7 +28,7 @@ Sources run in background threads (`src/runtime.rs`), so they may block but must
 not print anything. A refused request must be returned as an error: it is shown
 to the user, never worked around.
 
-## Current source: anime-sama
+## anime-sama
 
 Implementation: `src/sources/anime_sama.rs`
 
@@ -37,24 +37,55 @@ Implementation: `src/sources/anime_sama.rs`
 | Step | Method | How |
 |------|--------|-----|
 | Search | `POST /template-php/defaut/fetch.php` | Form body `query=...`, returns HTML fragments with `a.asn-search-result` links |
-| Seasons | `GET /catalogue/{slug}/` | Parse `panneauAnime("label", "path/lang")` JS calls; HEAD probe of the opened season for additional languages (VF, VA) |
-| Episodes | `GET /catalogue/{slug}/{path}/{lang}/episodes.js` | Parse `var epsN = [...]` arrays, pick best supported host |
+| Seasons | `GET /catalogue/{slug}/` | Parse `panneauAnime("label", "path/lang")` JS calls, except the commented ones |
+| Languages, episodes | `GET /catalogue/{slug}/{path}/{lang}/` | Read the variables below in the page |
+| Address of a player | `GET /api/lien.php?j={token}&l={id}` | Asked when the episode is played or downloaded, with a fresh token. Answers `{"u": "https://..."}` or `{"erreur": "..."}` |
 
-### Multi-source video hosts
+### Page of a season
 
-The `episodes.js` file contains multiple arrays (`eps1`, `eps2`, `eps3`...), each pointing to a different video host. The scraper picks the best one based on yt-dlp compatibility:
+| Variable | Content |
+|----------|---------|
+| `languesDispo` | Every language of the season |
+| `eps1`, `eps2`... | One array per video host, one position per episode: an address, or `lien:{id}` |
+| `epsMeta` | Host of each `lien:{id}`, then a mark if the video is deleted |
+| `epsJeton` | Token for `lien.php`. It expires: never keep it |
+| `lecteursInfos` | Hosts; those with `mort` no longer work |
+| `liensHS` | Broken addresses |
+| `epsOrdreFinal` | When missing, the first two arrays are swapped |
 
-| Priority | Host | Status |
-|----------|------|--------|
-| 1 | sibnet.ru | Supported by yt-dlp |
-| 2 | sendvid.com | Supported by yt-dlp |
-| - | others (vidmoly, embed4me...) | Offered in the browser only |
+Mirrors with an older version of the site have none of this. The arrays are then
+read in `episodes.js`, next to the page, and the languages are found with a HEAD
+request for each. The main site answers 403 to these requests.
 
-To update this list, edit `SUPPORTED_HOSTS` in `src/sources/mod.rs`.
+## voiranime
 
-### Language detection
+Implementation: `src/sources/voir_anime.rs`. Slugs start with `voiranime:`, which
+tells the two sites apart everywhere (progress, folders, TMDB choices).
 
-The anime pages (`panneauAnime()` calls) only list VOSTFR paths. VF and VA versions exist but aren't listed in the HTML. The scraper probes for them with HEAD requests on `episodes.js` for each season path.
+| Step | Method | How |
+|------|--------|-----|
+| Search | `POST /wp-admin/admin-ajax.php` | `action=wp-manga-search-manga&title=...`, returns JSON; only the `video` type is kept |
+| Seasons | none | One entry per season and per language: always a single season |
+| Episodes | `GET /anime/{slug}/` | `li.wp-manga-chapter > a`, latest first |
+| Players | `GET` the page of the episode, when playing | JSON of `thisChapterSources` |
+
+Episodes without a number ("OAV", "12.5") are numbered from 9001, so that new
+episodes never change their number.
+
+## Video hosts
+
+Implementation: `src/hosts.rs`. Every player of an episode is checked at once, and
+the highest picture wins. The search ends at the first 1080p, or 8 seconds after
+it started if one player works.
+
+| Hosts | How |
+|-------|-----|
+| sibnet, mail.ru, vk, ok.ru, dailymotion... | Left to yt-dlp |
+| sendvid, vidmoly, uqload, voembed... | Address read in the page of the player |
+| streamtape | Address put together from the page |
+| others | Same as above, then yt-dlp. An episode with only such hosts is offered in the browser on anime-sama |
+
+To support another host, edit the lists at the top of the file.
 
 ## Domain resolution & mirrors
 

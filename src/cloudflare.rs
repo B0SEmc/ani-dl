@@ -78,10 +78,6 @@ impl CfStore {
         Self::read(&Self::path())
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        store::save(path, self)
-    }
-
     /// Look up the entry for `url` (or bare host) by registrable host.
     pub fn get(&self, url: &str) -> Option<&CfToken> {
         let host = normalize_host(url);
@@ -89,23 +85,6 @@ impl CfStore {
             return None;
         }
         self.0.get(&host)
-    }
-
-    /// Store or update the `cf_clearance` entry for `host_or_url`.
-    pub fn set(&mut self, host_or_url: &str, token: impl Into<String>, ua: Option<String>) {
-        let host = normalize_host(host_or_url);
-        if host.is_empty() {
-            return;
-        }
-        let token = clean_token(&token.into()).to_string();
-        let ua = ua.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-        self.0.insert(host, CfToken { token, ua });
-    }
-
-    /// Whether a non-empty `cf_clearance` token is stored for `url`.
-    pub fn has_token(&self, url: &str) -> bool {
-        self.get(url)
-            .is_some_and(|rec| !clean_token(&rec.token).is_empty())
     }
 
     /// Hosts currently configured with a non-empty token.
@@ -296,32 +275,21 @@ mod tests {
 
     #[test]
     fn headers_strip_cookie_prefix_and_include_user_agent() {
-        let mut store = CfStore::default();
-        store.set(
-            "https://sub.anime-sama.to/page",
-            "  cf_clearance=abc123  ",
-            Some("  Mozilla/5.0 Test  ".into()),
-        );
-        assert!(store.has_token("https://anime-sama.to/catalogue/"));
-        assert!(!store.has_token("https://other.example/"));
-        assert_eq!(store.hosts(), ["anime-sama.to"]);
-
-        let headers = store.headers_for("https://anime-sama.to/other");
-        assert_eq!(headers.get(COOKIE).unwrap(), "cf_clearance=abc123");
-        assert_eq!(headers.get(USER_AGENT).unwrap(), "Mozilla/5.0 Test");
-    }
-
-    #[test]
-    fn store_round_trips_through_json() {
         let dir = TestDir::new();
         let path = dir.path().join("cloudflare.json");
-        let mut store = CfStore::default();
-        store.set("coflix.cymru", "tok_xyz", Some("UA/1.0".into()));
-        store.save(&path).unwrap();
-
-        let (loaded, warning) = CfStore::load(&path);
+        let written = r#"{"anime-sama.to": {"token": "  cf_clearance=abc123  ",
+            "ua": "  Mozilla/5.0 Test  "}, "vide.example": {"token": ""}}"#;
+        std::fs::write(&path, written).unwrap();
+        let (store, warning) = CfStore::load(&path);
         assert_eq!(warning, None);
-        assert_eq!(loaded, store);
+        assert_eq!(CfStore::read(&path), store);
+        assert_eq!(store.hosts(), ["anime-sama.to"]);
+        assert!(store.headers_for("https://other.example/").is_empty());
+        assert!(store.headers_for("https://vide.example/").is_empty());
+
+        let headers = store.headers_for("https://sub.anime-sama.to/other");
+        assert_eq!(headers.get(COOKIE).unwrap(), "cf_clearance=abc123");
+        assert_eq!(headers.get(USER_AGENT).unwrap(), "Mozilla/5.0 Test");
     }
 
     #[test]
@@ -369,8 +337,10 @@ mod tests {
             assert_eq!(req.header("user-agent"), Some("CustomBrowser/1.0"));
             TestResponse::new(200, "ok")
         });
-        let mut store = CfStore::default();
-        store.set(&base, "secret", Some("CustomBrowser/1.0".into()));
+        let store: CfStore = serde_json::from_str(
+            r#"{"127.0.0.1": {"token": "secret", "ua": "CustomBrowser/1.0"}}"#,
+        )
+        .unwrap();
         let client = build_client().unwrap();
         let resp = send_with_backoff(
             || store.apply(&base, client.get(&base)),

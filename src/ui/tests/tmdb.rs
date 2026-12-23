@@ -137,7 +137,10 @@ fn a_missing_key_is_only_an_invitation() {
     let mut app = app();
     assert_shows(&screen(&app, 100, 30), &["K", "TMDB", "Frieren  0/1 vus"]);
     press(&mut app, "3");
-    assert_shows(&screen(&app, 100, 30), &["S1 : 1 vidéo(s)", "/videos"]);
+    assert_shows(
+        &screen(&app, 100, 30),
+        &["+ Frieren  0/1 vus", "/videos/Frieren"],
+    );
 }
 
 #[test]
@@ -174,6 +177,7 @@ fn each_result_tells_where_it_comes_from() {
     });
     app.update(Msg::Searched {
         seq: 1,
+        site: Site::AnimeSama,
         result: Ok(vec![source("a", "Frieren"), source("b", "Franxx")]),
     });
     let shown = screen(&app, 100, 30);
@@ -194,11 +198,36 @@ fn each_result_tells_where_it_comes_from() {
 }
 
 #[test]
+fn a_dead_site_takes_one_line_when_the_other_one_answers() {
+    let mut app = app();
+    press(&mut app, "/fr\n");
+    let error = "accès refusé (403) :\ndétails sans fin";
+    let mut answer = |site, result| {
+        app.update(Msg::Searched {
+            seq: 1,
+            site,
+            result,
+        })
+    };
+    answer(Site::AnimeSama, Err(error.into()));
+    let slug = "voiranime:f".into();
+    let name = "Frieren".into();
+    answer(Site::VoirAnime, Ok(vec![AnimeResult { name, slug }]));
+    let shown = screen(&app, 100, 30);
+    assert_shows(
+        &shown,
+        &["✗ anime-sama : accès refusé (403)", "Frieren  voiranime"],
+    );
+    assert!(!shown.contains("sans fin"), "{shown}");
+}
+
+#[test]
 fn both_errors_of_a_search_are_shown_with_the_results() {
     let mut app = with_trend(false);
     press(&mut app, "/fr\n");
     app.update(Msg::Searched {
         seq: 1,
+        site: Site::AnimeSama,
         result: Err("accès refusé (403)".into()),
     });
     app.update(Msg::Titles {
@@ -254,6 +283,7 @@ fn the_correction_window_lists_the_candidates() {
     };
     app.update(Msg::Searched {
         seq: 1,
+        site: Site::AnimeSama,
         result: Ok(vec![frieren]),
     });
     press(&mut app, "\nm");

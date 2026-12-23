@@ -1,7 +1,7 @@
 //! What TMDB tells about an anime, and the windows about it.
 
 use super::theme::{CYAN, Icon};
-use super::{Theme, WIDE, draw_list, end_of, message, spinner, wrapped_height};
+use super::{Theme, WIDE, draw_list, end_of, journal, message, spinner, wrapped_height};
 use crate::app::{App, Candidate, Hit, Info, Load, Pick, Side};
 use crate::posters;
 use crate::tmdb::{Kind, Sheet, Title};
@@ -104,8 +104,11 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, scroll: usi
             Constraint::Min(0),
         ])
         .areas(top);
-        // Some terminals would draw the image over the window.
-        if let (Some(Load::Ready(poster)), None, None) = (poster, &app.modal, theme.motion.rain) {
+        // Some terminals would draw the image over the window or the message.
+        let hidden = app.modal.is_some()
+            || theme.motion.rain.is_some()
+            || journal::hides(&app.journal, super::inside(frame.area()), left);
+        if let (Some(Load::Ready(poster)), false) = (poster, hidden) {
             frame.render_widget(Image::new(&poster.0), left);
         }
         frame.render_widget(header, right);
@@ -216,7 +219,10 @@ pub fn draw_pick(frame: &mut Frame, area: Rect, pick: &Pick, theme: &Theme) {
     let len = pick.candidates.len();
     draw_list(frame, list, theme, len, Some(pick.selected), |i| {
         let line = match &pick.candidates[i] {
-            Candidate::Source(anime) => Line::from(anime.name.clone()),
+            Candidate::Source(anime) => Line::from(vec![
+                Span::raw(anime.name.clone()),
+                Span::styled(format!("  {}", anime.site().name()), theme.dim()),
+            ]),
             Candidate::Title(title) => title_line(title, theme),
             Candidate::Nothing => Line::from("Aucune fiche pour cet anime".italic()),
         };

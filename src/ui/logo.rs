@@ -123,7 +123,7 @@ fn put(buffer: &mut Buffer, area: Rect, x: u16, y: u16, sign: char, style: ratat
 
 /// Face of the mascot, and what she is busy with.
 pub fn mascot(app: &App, motion: Motion) -> (&'static str, String) {
-    let error = app.notice.as_ref().is_some_and(|notice| notice.error);
+    let error = app.journal.shows_error();
     let running = app.queue.running();
     let blink = motion.awake && motion.time % 4_000 < 150;
     if error {
@@ -134,7 +134,7 @@ pub fn mascot(app: &App, motion: Motion) -> (&'static str, String) {
         ("(ò_ó)", format!("{running} en cours"))
     } else if app.busy() {
         ("(o_O)", "je cherche…".into())
-    } else if app.notice.is_some() {
+    } else if !app.journal.toasts.is_empty() {
         ("(^o^)", String::new())
     } else if !motion.awake {
         ("(-_-)", "zZ".into())

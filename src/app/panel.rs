@@ -101,11 +101,7 @@ impl App {
             }
             (KeyCode::Enter, Choice::AddFolder) => {
                 self.back_to_panel = Some(panel.selected);
-                self.modal = Some(Modal::AddFolder {
-                    input: String::new(),
-                    error: None,
-                });
-                return vec![];
+                return self.add_folder();
             }
             (KeyCode::Enter, Choice::About) => {
                 self.back_to_panel = Some(panel.selected);
@@ -240,7 +236,7 @@ impl App {
             Load::Ready(titles) => titles.as_slice(),
             _ => &[],
         };
-        let lines = crate::matching::merge(&[], trends, &self.tmdb.choices);
+        let lines = crate::matching::merge(&[], trends, &Default::default(), &self.tmdb.choices);
         self.search.ideas = !lines.is_empty();
         self.search.lines = lines;
         self.search.selected = 0;

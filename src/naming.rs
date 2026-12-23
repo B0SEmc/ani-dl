@@ -67,6 +67,42 @@ pub fn parse_stem(anime: &str, season: &str, stem: &str) -> Option<(u32, String)
     known.then_some((digits.parse().ok()?, lang.to_lowercase()))
 }
 
+/// Title without what a site or a folder adds after it.
+pub fn bare_title(name: &str) -> &str {
+    let mut name = name.trim();
+    for mark in ["(voiranime)", "(vf)", "(vostfr)"] {
+        let start = name.len().saturating_sub(mark.len());
+        let end = name.get(start..).filter(|_| start > 0);
+        if end.is_some_and(|end| end.eq_ignore_ascii_case(mark)) {
+            name = name[..start].trim_end();
+        }
+    }
+    name
+}
+
+/// Title of the series, when a season number ends the name: "Overlord 4",
+/// "Overlord IV", "Overlord S4" or "Overlord Saison 4".
+pub fn season_title(name: &str) -> Option<(&str, u32)> {
+    let (title, last) = name.trim().rsplit_once(' ')?;
+    let number = match last {
+        "II" => 2,
+        "III" => 3,
+        "IV" => 4,
+        // More would rather be a part of the title: Mob Psycho 100.
+        _ => match last.trim_start_matches(['S', 's']).as_bytes() {
+            [digit @ b'2'..=b'9'] if last.len() <= 2 => u32::from(digit - b'0'),
+            _ => return None,
+        },
+    };
+    let title = title.trim_end();
+    let words = title.rsplit_once(' ').unwrap_or(("", title));
+    let title = match words.1.to_lowercase().as_str() {
+        "saison" | "season" => words.0.trim_end_matches([' ', ':', '-']),
+        _ => title,
+    };
+    (!title.is_empty()).then_some((title, number))
+}
+
 /// Same result for titles that differ by case, accents, spacing or punctuation.
 pub fn normalize_title(title: &str) -> String {
     let letters: String = title
@@ -194,5 +230,27 @@ mod tests {
             normalize_title("Naruto Shippuden")
         );
         assert_ne!(normalize_title("が"), normalize_title("か"));
+    }
+
+    #[test]
+    fn a_season_number_is_told_apart_from_the_title() {
+        for (name, expected) in [
+            ("Sousou no Frieren 2", Some(("Sousou no Frieren", 2))),
+            ("Overlord IV", Some(("Overlord", 4))),
+            ("Mob Psycho 100 III", Some(("Mob Psycho 100", 3))),
+            ("Kaiju No 8 S2", Some(("Kaiju No 8", 2))),
+            ("Dr. Stone Saison 4", Some(("Dr. Stone", 4))),
+            ("Dr. Stone: Season 4", Some(("Dr. Stone", 4))),
+            ("Mob Psycho 100", None),
+            ("Steins;Gate 0", None),
+            ("Ranma 1", None),
+            ("Akudama", None),
+            ("Ao no ii", None),
+            ("2", None),
+            ("Saison 2", None),
+            ("", None),
+        ] {
+            assert_eq!(season_title(name), expected, "{name}");
+        }
     }
 }

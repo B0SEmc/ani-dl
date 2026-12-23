@@ -23,18 +23,32 @@ This project follows [Semantic Versioning](https://semver.org):
 
 ### Added
 
+- voiranime, next to anime-sama. Both are searched at the same time, and each
+  result tells where it comes from. One can fail without stopping the other.
+- Messages appear in a frame in the corner, then leave by themselves. `J` opens the
+  journal, which keeps them complete, with their time, until you remove them.
+- Results named in Japanese ("Sousou no Frieren") and later seasons ("Overlord II",
+  "Overlord 4") get the TMDB information of their series.
+- The best quality is chosen among all the players of an episode. Streamtape,
+  Vidmoly and Uqload are now supported.
 - Home, search, library and downloads tabs, usable with the keyboard or the mouse.
 - Playback resumes where it stopped: "Reprendre" on the home tab, `ani-dl continue`.
 - `ani-dl <title>` searches at once; `ani-dl doctor` checks the installation.
-- Downloads in the background, with their history. Interrupted ones are offered again.
+- Downloads in the background, with their history, and an animation while they get
+  ready. Each one can be paused and resumed (`p`). Interrupted ones are offered
+  again.
 - Descriptions, posters, trends and "Où regarder" from TMDB, with an optional key.
 - Settings window (`,`): every change is applied and saved at once.
 - About window (`A`), and the version at the bottom right of the screen.
-- Folders can be added to the library, and removed from it.
+- The library is a tree of folders, opened in place with the arrows.
+- Folders are added to the library by browsing the disk, where one can also be
+  created, and removed from it.
 - Nerd Font icons, colors and light animations, which can all be turned off.
 
 ### Fixed
 
+- anime-sama works again: its episodes are read in the page of the season, since
+  the site now refuses the file used before (error 403).
 - Seasons, languages and missing episodes of anime-sama are read correctly.
 - A source that refuses to answer is reported as such, not as "no results".
 

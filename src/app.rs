@@ -2,10 +2,14 @@
 //! effects; it never touches the network, the disk or the terminal.
 
 mod info;
+mod journal;
 mod panel;
+pub mod picker;
 mod resume;
+mod tree;
 
 pub use info::{Candidate, Info, Pick, Side};
+pub use journal::{Entry, Journal};
 pub use panel::{Choice, PROJECT, Panel};
 pub use resume::{HomeItem, Resume, Start};
 
@@ -16,13 +20,16 @@ use crate::naming;
 use crate::posters::Poster;
 use crate::process::now;
 use crate::progress::{EpisodeKey, Progress, State};
-use crate::settings::{Settings, expand_home};
-use crate::sources::{AnimeResult, Episode, LangProbe, SeasonInfo, is_playable};
+use crate::settings::Settings;
+use crate::sources::{AnimeResult, Episode, LangProbe, SeasonInfo, Site, Video};
 use crate::tmdb::{Id, Sheet, Title, Token};
 use info::Tmdb;
+use picker::Picker;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+pub use tree::{Branch, Kind};
+use tree::{Node, Tree};
 
 /// Ticks (100 ms each) between the last keystroke and the search.
 const SEARCH_DELAY: u8 = 3;
@@ -50,8 +57,10 @@ pub enum Msg {
     Key(KeyEvent),
     /// Every 100 ms.
     Tick,
+    /// Each site answers on its own.
     Searched {
         seq: u64,
+        site: Site,
         result: Result<Vec<AnimeResult>, String>,
     },
     Seasons {
@@ -87,6 +96,14 @@ pub enum Msg {
     FolderChecked {
         path: PathBuf,
         exists: bool,
+    },
+    FolderListed {
+        path: PathBuf,
+        result: Result<Vec<String>, String>,
+    },
+    FolderCreated {
+        path: PathBuf,
+        result: Result<(), String>,
     },
     Trashed(Result<(), String>),
     Titles {
@@ -136,6 +153,13 @@ pub enum Msg {
     Resized,
 }
 
+/// What to play.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Media {
+    File(PathBuf),
+    Online(Video),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Quit,
@@ -155,7 +179,8 @@ pub enum Effect {
     },
     Scan(Vec<PathBuf>),
     Play {
-        target: String,
+        media: Media,
+        title: String,
         key: EpisodeKey,
         start: f64,
     },
@@ -167,9 +192,11 @@ pub enum Effect {
         season: Option<(String, String)>,
     },
     Trash(PathBuf),
-    Download(Download),
+    Download(Box<Download>),
     CancelDownload(u64),
     CheckFolder(PathBuf),
+    ListFolder(PathBuf),
+    CreateFolder(PathBuf),
     SaveProgress,
     SaveDownloads,
     SaveLinks,
@@ -218,10 +245,11 @@ pub struct Search {
     /// Ticks left before searching.
     due: Option<u8>,
     seq: u64,
-    pub loading: bool,
+    /// Sites that have not answered yet.
+    pub waiting: Vec<Site>,
     pub results: Vec<AnimeResult>,
-    pub error: Option<String>,
-    /// The current results answer a query (as opposed to "nothing asked yet").
+    pub errors: Vec<(Site, String)>,
+    /// At least one site has answered the query.
     pub answered: bool,
     pub titles: Vec<Title>,
     pub titles_loading: bool,
@@ -294,10 +322,7 @@ pub enum Modal {
         scroll: usize,
     },
     Welcome,
-    AddFolder {
-        input: String,
-        error: Option<String>,
-    },
+    AddFolder(Picker),
     RemoveFolder {
         selected: usize,
     },
@@ -311,13 +336,11 @@ pub enum Modal {
     },
     Pick(Pick),
     Settings(Panel),
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Notice {
-    pub text: String,
-    /// Errors stay until dismissed; others until the next key.
-    pub error: bool,
+    Journal {
+        selected: usize,
+        /// Lines skipped, when the selected message is taller than the window.
+        scroll: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -326,8 +349,7 @@ pub struct Playing {
     /// Name of the anime, to find it again on the source.
     name: String,
     key: EpisodeKey,
-    /// Page of the video when it is streamed.
-    url: Option<String>,
+    online: bool,
 }
 
 /// What a click can touch.
@@ -336,9 +358,12 @@ pub enum Hit {
     /// Opens in the browser.
     Link(&'static str),
     About,
+    Journal,
     Tab(Tab),
     /// Line of the current list.
     Row(usize),
+    /// Mark opening a folder of the library.
+    Fold(usize),
     /// Same as pressing this key.
     Key(KeyCode),
 }
@@ -383,6 +408,8 @@ pub struct App {
     pub tab: Tab,
     pub settings: Settings,
     pub library: Library,
+    /// Same videos, as the library tab shows them.
+    pub tree: Tree,
     pub scanning: bool,
     pub progress: Progress,
     pub links: Links,
@@ -391,14 +418,12 @@ pub struct App {
     pub search: Search,
     pub home_selected: usize,
     pub library_selected: usize,
-    /// Selected line when the loose videos are open.
-    pub loose: Option<usize>,
     pub download_selected: Option<u64>,
     detail: Option<(Tab, Detail)>,
     /// Seasons already loaded from the source, by slug.
     cache: HashMap<String, Vec<Season>>,
     pub modal: Option<Modal>,
-    pub notice: Option<Notice>,
+    pub journal: Journal,
     pub playing: Option<Playing>,
     pub tmdb: Tmdb,
     nerd_font: bool,
@@ -443,10 +468,10 @@ impl App {
         } else {
             None
         };
-        let notice = (!setup.warnings.is_empty()).then(|| Notice {
-            text: setup.warnings.join(" · "),
-            error: true,
-        });
+        let mut journal = Journal::default();
+        for warning in setup.warnings {
+            journal.add(warning, true, now());
+        }
         let mut effects = vec![Effect::Scan(settings.all_dirs())];
         let mut app = Self {
             tab: Tab::Home,
@@ -460,12 +485,12 @@ impl App {
             search: Search::default(),
             home_selected: 0,
             library_selected: 0,
-            loose: None,
+            tree: Tree::default(),
             download_selected: None,
             detail: None,
             cache: HashMap::new(),
             modal,
-            notice,
+            journal,
             playing: None,
             tmdb: Tmdb::new(
                 setup.tmdb,
@@ -518,9 +543,9 @@ impl App {
             Msg::Key(key) if key.kind == KeyEventKind::Release => vec![],
             Msg::Key(key) => self.on_key(key),
             Msg::Tick => self.on_tick(),
-            Msg::Searched { seq, result } => {
-                self.on_searched(seq, result);
-                vec![]
+            Msg::Searched { seq, site, result } => {
+                self.on_searched(seq, site, result);
+                self.check_names()
             }
             Msg::Seasons { slug, result } => {
                 let mut effects = self.on_seasons(&slug, result);
@@ -575,12 +600,20 @@ impl App {
             }
             Msg::Transfer { id, transfer } => {
                 if let Some(download) = self.queue.get_mut(id) {
+                    if transfer.player.is_some() {
+                        download.player.clone_from(&transfer.player);
+                    }
                     download.transfer = transfer;
                 }
                 vec![]
             }
             Msg::DownloadEnded { id, outcome } => self.on_download_ended(id, outcome),
             Msg::FolderChecked { path, exists } => self.on_folder_checked(path, exists),
+            Msg::FolderListed { path, result } => {
+                self.on_folder_listed(path, result);
+                vec![]
+            }
+            Msg::FolderCreated { path, result } => self.on_folder_created(path, result),
             Msg::Trashed(Ok(())) => {
                 self.inform("Vidéo mise à la corbeille");
                 self.rescan()
@@ -591,7 +624,7 @@ impl App {
             }
             Msg::Titles { seq, result } => {
                 self.on_titles(seq, result);
-                vec![]
+                self.check_names()
             }
             Msg::Trends(result) => {
                 self.on_trends(result);
@@ -659,9 +692,8 @@ impl App {
     /// Changes when another screen is shown.
     pub fn scene(&self) -> String {
         let title = self.detail().map_or("", |detail| &detail.title);
-        let loose = self.loose.is_some();
         let sheet = self.wide_sheet.is_some();
-        format!("{:?} {title} {loose} {sheet}", self.tab)
+        format!("{:?} {title} {sheet}", self.tab)
     }
 
     /// Something on screen is waiting for an answer.
@@ -676,6 +708,7 @@ impl App {
         let window = match &self.modal {
             Some(Modal::Key { checking, .. }) => *checking,
             Some(Modal::Pick(pick)) => pick.loading,
+            Some(Modal::AddFolder(picker)) => picker.folders == Load::Loading,
             _ => false,
         };
         let info = match self.info() {
@@ -686,7 +719,7 @@ impl App {
         window
             || info
             || self.scanning
-            || self.search.loading
+            || !self.search.waiting.is_empty()
             || self.search.titles_loading
             || self.tmdb.trends == Load::Loading
             || self.queue.running() > 0
@@ -809,12 +842,22 @@ impl App {
                 self.open_about();
                 return vec![];
             }
+            Hit::Journal => {
+                self.open_journal();
+                return vec![];
+            }
             Hit::Tab(tab) if self.modal.is_none() => {
                 self.forget_play();
                 return self.go_to(tab);
             }
             Hit::Tab(_) => return vec![],
             Hit::Key(code) => return self.on_key(code.into()),
+            Hit::Fold(index) => {
+                self.forget_play();
+                self.library_selected = index;
+                self.tree.toggle(index);
+                return vec![];
+            }
             Hit::Row(index) => index,
         };
         let before = self.selection();
@@ -824,6 +867,11 @@ impl App {
         self.forget_play();
         if let Some(Modal::Pick(pick)) = &mut self.modal {
             pick.selected = index.min(pick.candidates.len().saturating_sub(1));
+        } else if let Some(Modal::Journal { selected, scroll }) = &mut self.modal {
+            *selected = index.min(self.journal.entries.len().saturating_sub(1));
+            *scroll = 0;
+        } else if let Some(Modal::AddFolder(picker)) = &mut self.modal {
+            picker.selected = index;
         } else if let Some(Modal::RemoveFolder { selected }) = &mut self.modal {
             *selected = index.min(self.settings.library_dirs.len().saturating_sub(1));
         } else if let Some(Modal::Settings(panel)) = &mut self.modal {
@@ -839,7 +887,6 @@ impl App {
             match self.tab {
                 Tab::Home => self.home_selected = index,
                 Tab::Search => self.search.selected = index,
-                Tab::Library if self.loose.is_some() => self.loose = Some(index),
                 Tab::Library => self.library_selected = index,
                 Tab::Downloads => {
                     self.download_selected = self.queue.sorted().get(index).map(|d| d.id);
@@ -854,7 +901,12 @@ impl App {
         if let Some(Modal::Pick(pick)) = &self.modal {
             return pick.selected;
         }
-        if let Some(Modal::RemoveFolder { selected }) = &self.modal {
+        if let Some(Modal::AddFolder(picker)) = &self.modal {
+            return picker.selected;
+        }
+        if let Some(Modal::RemoveFolder { selected } | Modal::Journal { selected, .. }) =
+            &self.modal
+        {
             return *selected;
         }
         if let Some(Modal::Settings(panel)) = &self.modal {
@@ -866,7 +918,7 @@ impl App {
         match self.tab {
             Tab::Home => self.home_selected,
             Tab::Search => self.search.selected,
-            Tab::Library => self.loose.unwrap_or(self.library_selected),
+            Tab::Library => self.library_selected,
             Tab::Downloads => self.download_index(),
         }
     }
@@ -888,14 +940,9 @@ impl App {
         if self.modal.is_some() {
             return self.on_modal_key(key);
         }
-        if let Some(notice) = &self.notice {
-            let error = notice.error;
-            if !error || key.code == KeyCode::Esc {
-                self.notice = None;
-                if error {
-                    return vec![];
-                }
-            }
+        if key.code == KeyCode::Esc && self.journal.shows_error() {
+            self.journal.read();
+            return vec![];
         }
         match key.code {
             KeyCode::Tab => return self.go_to(self.tab.shifted(1)),
@@ -957,6 +1004,10 @@ impl App {
                 self.open_key();
                 vec![]
             }
+            KeyCode::Char('J') => {
+                self.open_journal();
+                vec![]
+            }
             KeyCode::Char('q') => self.ask_quit(),
             code => {
                 if let Some(scroll) = &mut self.wide_sheet {
@@ -973,7 +1024,6 @@ impl App {
                     _ if self.detail().is_some() => self.on_detail_key(code),
                     Tab::Home => self.on_home_key(code),
                     Tab::Search => self.on_results_key(code),
-                    Tab::Library if self.loose.is_some() => self.on_loose_key(code),
                     Tab::Library => self.on_library_key(code),
                     Tab::Downloads => self.on_downloads_key(code),
                 });
@@ -1017,6 +1067,10 @@ impl App {
                 self.modal = Some(Modal::Help { about, scroll });
                 effects
             }
+            Some(Modal::Journal { selected, scroll }) => {
+                self.on_journal_key(selected, scroll, key.code);
+                vec![]
+            }
             Some(Modal::Key {
                 input, checking, ..
             }) => self.on_key_input(input, checking, key),
@@ -1028,30 +1082,16 @@ impl App {
                     vec![Effect::SaveSettings]
                 }
                 KeyCode::Char('a') => {
-                    self.modal = Some(Modal::AddFolder {
-                        input: self.current_dir.clone(),
-                        error: None,
-                    });
-                    vec![Effect::SaveSettings]
+                    let mut effects = vec![Effect::SaveSettings];
+                    effects.extend(self.browse(self.current_dir.clone().into()));
+                    effects
                 }
                 _ => {
                     self.modal = Some(Modal::Welcome);
                     vec![]
                 }
             },
-            Some(Modal::AddFolder { mut input, .. }) => {
-                match key.code {
-                    KeyCode::Esc => return vec![],
-                    KeyCode::Enter if !input.trim().is_empty() => {
-                        let path = Path::new(&self.current_dir).join(expand_home(&input));
-                        self.modal = Some(Modal::AddFolder { input, error: None });
-                        return vec![Effect::CheckFolder(path)];
-                    }
-                    _ => edit(&mut input, key),
-                };
-                self.modal = Some(Modal::AddFolder { input, error: None });
-                vec![]
-            }
+            Some(Modal::AddFolder(picker)) => self.on_picker_key(picker, key),
             Some(Modal::RemoveFolder { mut selected }) => {
                 let len = self.settings.library_dirs.len();
                 if len == 0 {
@@ -1078,6 +1118,11 @@ impl App {
             Some(Modal::Delete(path)) if yes => vec![Effect::Trash(path)],
             Some(Modal::ResumeDownloads) if yes => {
                 self.queue.release();
+                // An episode asked at startup is about to play: do not leave it.
+                let playing = matches!(self.start, Start::Continue | Start::Episode(_));
+                if !playing && self.autoplay.is_none() {
+                    self.go_to(Tab::Downloads);
+                }
                 self.start_downloads()
             }
             Some(Modal::Quit) if yes => self.quit(),
@@ -1129,7 +1174,7 @@ impl App {
                 _ => vec![],
             },
             KeyCode::Char('r')
-                if self.search.error.is_some() || self.search.titles_error.is_some() =>
+                if !self.search.errors.is_empty() || self.search.titles_error.is_some() =>
             {
                 self.search_now()
             }
@@ -1142,11 +1187,7 @@ impl App {
 
     fn on_home_key(&mut self, code: KeyCode) -> Effects {
         if code == KeyCode::Char('a') {
-            self.modal = Some(Modal::AddFolder {
-                input: String::new(),
-                error: None,
-            });
-            return vec![];
+            return self.add_folder();
         }
         if code != KeyCode::Enter {
             let len = self.home_items().count();
@@ -1168,19 +1209,8 @@ impl App {
     }
 
     fn on_library_key(&mut self, code: KeyCode) -> Effects {
-        let animes = self.library.animes.len();
         match code {
-            KeyCode::Enter => match self.library.animes.get(self.library_selected) {
-                Some(anime) => self.open_local(anime.name.clone()),
-                None if !self.library.loose.is_empty() => self.loose = Some(0),
-                None => {}
-            },
-            KeyCode::Char('a') => {
-                self.modal = Some(Modal::AddFolder {
-                    input: String::new(),
-                    error: None,
-                });
-            }
+            KeyCode::Char('a') => return self.add_folder(),
             KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
                 if self.settings.library_dirs.is_empty() {
                     self.inform(
@@ -1189,37 +1219,105 @@ impl App {
                 } else {
                     self.modal = Some(Modal::RemoveFolder { selected: 0 });
                 }
+                return vec![];
             }
             KeyCode::Char('r') => return self.rescan(),
-            _ => {
-                let len = animes + usize::from(!self.library.loose.is_empty());
-                step(&mut self.library_selected, len, code);
+            _ => {}
+        }
+        let index = self.library_selected;
+        let lines = self.tree.lines();
+        let len = lines.len();
+        let Some(line) = lines.get(index) else {
+            return vec![];
+        };
+        let (node, open, parent) = (line.node, line.open, line.parent);
+        match code {
+            KeyCode::Enter => match &node.kind {
+                Kind::Anime(name) => {
+                    let name = name.clone();
+                    self.open_local(name);
+                }
+                Kind::Video(_) => {
+                    let name = line.anime.unwrap_or_default().to_string();
+                    let (path, key) = (node.path.clone(), self.tree_keys(line).pop_first());
+                    return key.map_or(vec![], |key| self.play_file(&path, key, name));
+                }
+                Kind::Folder | Kind::Season => self.tree.toggle(index),
+            },
+            // Into the folder, or out of it.
+            KeyCode::Right if open => self.library_selected += 1,
+            KeyCode::Right => self.tree.toggle(index),
+            KeyCode::Left if open => self.tree.toggle(index),
+            KeyCode::Left => self.library_selected = parent.unwrap_or(index),
+            KeyCode::Char('v') => {
+                if !matches!(node.kind, Kind::Season | Kind::Video(_)) {
+                    self.inform("Choisis une saison ou une vidéo à marquer");
+                    return vec![];
+                }
+                let keys = self.tree_keys(line);
+                return self.toggle_all_seen(keys);
             }
+            KeyCode::Char('D') if node.is_video() => {
+                self.modal = Some(Modal::Delete(node.path.clone()));
+            }
+            KeyCode::Char('D') => self.inform("Choisis une vidéo à supprimer"),
+            _ => step(&mut self.library_selected, len, code),
         }
         vec![]
     }
 
-    fn on_loose_key(&mut self, code: KeyCode) -> Effects {
-        let Some(mut selected) = self.loose else {
-            return vec![];
+    /// Everything that can be watched in a line of the library.
+    fn tree_keys(&self, line: &Branch) -> BTreeSet<EpisodeKey> {
+        let mut keys = BTreeSet::new();
+        self.add_tree_keys(line.node, line.anime, line.season, &mut keys);
+        keys
+    }
+
+    fn add_tree_keys(
+        &self,
+        node: &Node,
+        anime: Option<&str>,
+        season: Option<&str>,
+        keys: &mut BTreeSet<EpisodeKey>,
+    ) {
+        let season = match node.kind {
+            Kind::Season => Some(node.name.as_str()),
+            _ => season,
         };
-        let path = self.library.loose.get(selected).cloned();
-        match (code, path) {
-            (KeyCode::Esc | KeyCode::Backspace, _) => self.loose = None,
-            (KeyCode::Enter, Some(path)) => {
-                return self.play_file(&path, Self::loose_key(&path), String::new());
+        if let Kind::Video(None) = node.kind {
+            keys.insert(Self::loose_key(&node.path));
+        }
+        // Once for the whole season: these ids are not free.
+        let ids = anime.zip(season).map(|(a, s)| self.links.ids(a, s));
+        let mut add = |node: &Node| {
+            if let (Kind::Video(Some((number, _))), Some((anime, season))) = (&node.kind, &ids) {
+                keys.insert(EpisodeKey {
+                    anime: anime.clone(),
+                    season: season.clone(),
+                    number: *number,
+                });
             }
-            (KeyCode::Char('v'), Some(path)) => {
-                self.keep_home(|app| app.progress.toggle_seen(&Self::loose_key(&path), now()));
-                return vec![Effect::SaveProgress];
-            }
-            (KeyCode::Char('D'), Some(path)) => self.modal = Some(Modal::Delete(path)),
-            _ => {
-                step(&mut selected, self.library.loose.len(), code);
-                self.loose = Some(selected);
+        };
+        add(node);
+        node.children.iter().for_each(&mut add);
+        for child in &node.children {
+            if !matches!(child.kind, Kind::Video(Some(_))) {
+                self.add_tree_keys(child, anime, season, keys);
             }
         }
-        vec![]
+    }
+
+    /// Videos seen in a line of the library, and all of them.
+    pub fn seen_in(&self, line: &Branch) -> (usize, usize) {
+        let keys = self.tree_keys(line);
+        let seen = |key: &&EpisodeKey| self.progress.state(key) == State::Seen;
+        (keys.iter().filter(seen).count(), keys.len())
+    }
+
+    /// State of a video of the library.
+    pub fn state_in(&self, line: &Branch) -> State {
+        let key = self.tree_keys(line).pop_first();
+        key.map_or(State::New, |key| self.progress.state(&key))
     }
 
     fn on_downloads_key(&mut self, code: KeyCode) -> Effects {
@@ -1242,7 +1340,9 @@ impl App {
                 if self.downloads_locked {
                     return vec![];
                 }
-                if download.held {
+                if download.is_active() && download.paused {
+                    self.queue.resume(id);
+                } else if download.held {
                     self.queue.release();
                 } else if !self.queue.retry(id) {
                     self.inform("Cet épisode est déjà en cours de téléchargement");
@@ -1250,8 +1350,32 @@ impl App {
                 }
                 return self.start_downloads();
             }
+            KeyCode::Char('p') => {
+                if self.downloads_locked {
+                    return vec![];
+                }
+                if !download.is_active() {
+                    self.inform("Ce téléchargement est terminé : rien à mettre en pause");
+                    return vec![];
+                }
+                // Selected even if it was only the first one: it will move.
+                self.download_selected = Some(id);
+                if download.paused || download.held {
+                    self.queue.resume(id);
+                    return self.start_downloads();
+                }
+                let mut effects = vec![];
+                if self.queue.pause(id) {
+                    effects.push(Effect::CancelDownload(id));
+                }
+                effects.push(Effect::SaveDownloads);
+                return effects;
+            }
             KeyCode::Char('x') => match download.status {
-                Status::Running => return vec![Effect::CancelDownload(id)],
+                Status::Running => {
+                    self.queue.abandon(id);
+                    return vec![Effect::CancelDownload(id)];
+                }
                 Status::Queued => {
                     self.queue.finish(id, Outcome::Cancelled, now());
                     return vec![Effect::SaveDownloads];
@@ -1313,7 +1437,7 @@ impl App {
             KeyCode::Char('m') => return self.open_pick(),
             KeyCode::Char('b') => {
                 if let Some(episode) = rows.get(selected).and_then(|row| row.remote) {
-                    return vec![Effect::Open(episode.url.clone())];
+                    return vec![Effect::Open(episode.video.address().into())];
                 }
                 // Refused to the app, the list may be visible in a browser.
                 let Some(anime) = detail.source.clone() else {
@@ -1370,6 +1494,9 @@ impl App {
     // ---- Search ----
 
     fn on_tick(&mut self) -> Effects {
+        if self.shows_toasts() {
+            self.journal.tick();
+        }
         let mut effects = self.complete_info();
         effects.extend(self.tick_pick());
         self.show_near();
@@ -1399,7 +1526,7 @@ impl App {
             self.suggest();
             return vec![];
         }
-        search.loading = true;
+        search.waiting = Site::ALL.to_vec();
         search.titles_loading = self.tmdb.enabled;
         let mut effects = vec![Effect::Search {
             seq,
@@ -1411,16 +1538,25 @@ impl App {
         effects
     }
 
-    fn on_searched(&mut self, seq: u64, result: Result<Vec<AnimeResult>, String>) {
+    fn on_searched(&mut self, seq: u64, site: Site, result: Result<Vec<AnimeResult>, String>) {
         let search = &mut self.search;
         if seq != search.seq {
             return;
         }
-        search.loading = false;
-        search.answered = result.is_ok();
+        search.waiting.retain(|other| *other != site);
         match result {
-            Ok(results) => search.results = results,
-            Err(error) => search.error = Some(error),
+            Ok(results) => {
+                search.answered = true;
+                search.results.extend(results);
+                search.results.sort_by_key(AnimeResult::site);
+            }
+            Err(error) => {
+                search.errors.push((site, error));
+                // The other one may still answer: keep the previous lines.
+                if !search.waiting.is_empty() {
+                    return;
+                }
+            }
         }
         self.refresh_lines();
     }
@@ -1451,7 +1587,12 @@ impl App {
             true => None,
             false => search.lines.get(search.selected).cloned(),
         };
-        search.lines = matching::merge(&search.results, &search.titles, &self.tmdb.choices);
+        search.lines = matching::merge(
+            &search.results,
+            &search.titles,
+            &self.tmdb.names_of(&search.titles),
+            &self.tmdb.choices,
+        );
         let same = |line: &Line| {
             selected.as_ref().is_some_and(|old| {
                 let title = |line: &Line| line.title.as_ref().map(|t| t.id);
@@ -1514,7 +1655,11 @@ impl App {
         match self.links.slug(&folder) {
             // Same title, but another anime.
             Some(slug) if slug != anime.slug => {
-                format!("{folder} ({})", naming::anime_folder(&anime.slug))
+                let marked = format!("{folder} ({})", anime.site().name());
+                match anime.site() {
+                    Site::VoirAnime if self.links.slug(&marked).is_none() => marked,
+                    _ => format!("{folder} ({})", naming::anime_folder(&anime.slug)),
+                }
             }
             _ => self
                 .library
@@ -1592,10 +1737,19 @@ impl App {
         self.scanning = false;
         self.keep_home(|app| app.library = library);
         self.sync_local_seasons();
-        let lines = self.library.animes.len() + usize::from(!self.library.loose.is_empty());
-        self.library_selected = self.library_selected.min(lines.saturating_sub(1));
-        let loose = self.library.loose.len();
-        self.loose = self.loose.filter(|_| loose > 0).map(|i| i.min(loose - 1));
+        let path = |app: &Self| {
+            let lines = app.tree.lines();
+            lines.get(app.library_selected).map(|l| l.node.path.clone())
+        };
+        let selected = path(self);
+        self.tree.fill(&self.library, &self.settings.all_dirs());
+        // The same line, or the one that took its place.
+        let lines = self.tree.lines();
+        let same = lines
+            .iter()
+            .position(|l| Some(&l.node.path) == selected.as_ref());
+        let last = lines.len().saturating_sub(1);
+        self.library_selected = same.unwrap_or(self.library_selected.min(last));
         let empty =
             |(_, d): &(Tab, Detail)| d.remote == Load::Idle && d.seasons.is_empty() && !d.from_tmdb;
         if self.detail.as_ref().is_some_and(empty) {
@@ -1926,11 +2080,11 @@ impl App {
             let path = file.path.clone();
             return self.play_file(&path, key, name);
         }
-        let Some(url) = row.remote.map(|e| e.url.clone()) else {
+        let Some(video) = row.remote.map(|e| e.video.clone()) else {
             return vec![];
         };
-        if !is_playable(&url) {
-            let host = url.split('/').nth(2).unwrap_or("inconnu").to_string();
+        if !video.is_playable() {
+            let host = video.host();
             self.fail(format!(
                 "Hébergeur non pris en charge ({host}). b : ouvrir dans le navigateur"
             ));
@@ -1938,12 +2092,12 @@ impl App {
         }
         let title = naming::file_stem(&detail.folder, &season.folder, row.number, lang);
         self.play(
-            format!("ytdl://{url}"),
+            Media::Online(video),
             Playing {
                 title,
                 name,
                 key,
-                url: Some(url),
+                online: true,
             },
         )
     }
@@ -1955,32 +2109,37 @@ impl App {
             .to_string_lossy()
             .into_owned();
         self.play(
-            path.display().to_string(),
+            Media::File(path.into()),
             Playing {
                 title,
                 name,
                 key,
-                url: None,
+                online: false,
             },
         )
     }
 
-    fn play(&mut self, target: String, playing: Playing) -> Effects {
+    fn play(&mut self, media: Media, playing: Playing) -> Effects {
         if let Some(current) = &self.playing {
             let text = format!("Une lecture est déjà en cours : {}", current.title);
             self.inform(text);
             return vec![];
         }
-        let key = playing.key.clone();
+        let (title, key) = (playing.title.clone(), playing.key.clone());
         self.playing = Some(playing);
         let start = self.progress.resume_at(&key);
-        vec![Effect::Play { target, key, start }]
+        vec![Effect::Play {
+            media,
+            title,
+            key,
+            start,
+        }]
     }
 
     fn on_played(&mut self, result: Result<(), String>) {
         let playing = self.playing.take();
         if let Err(error) = result {
-            let online = playing.is_some_and(|p| p.url.is_some());
+            let online = playing.is_some_and(|p| p.online);
             let hint = if online {
                 " · b : ouvrir dans le navigateur"
             } else {
@@ -2002,10 +2161,14 @@ impl App {
         } else {
             detail.marked.clone()
         };
-        let keys: Vec<_> = numbers
+        let keys: BTreeSet<_> = numbers
             .into_iter()
             .map(|n| self.key(detail, season, n))
             .collect();
+        self.toggle_all_seen(keys)
+    }
+
+    fn toggle_all_seen(&mut self, keys: BTreeSet<EpisodeKey>) -> Effects {
         // A mixed selection becomes entirely seen.
         let all_seen = keys
             .iter()
@@ -2049,11 +2212,11 @@ impl App {
             }
             match row.remote {
                 _ if row.local.iter().any(|e| e.lang == lang) => present += 1,
-                Some(episode) if is_playable(&episode.url) => requests.push(Request {
+                Some(episode) if episode.video.is_playable() => requests.push(Request {
                     title: naming::file_stem(&detail.folder, &season.folder, row.number, &lang),
                     key: self.key(detail, season, row.number),
                     lang: lang.clone(),
-                    url: episode.url.clone(),
+                    video: episode.video.clone(),
                     dir: self
                         .settings
                         .download_dir
@@ -2094,7 +2257,7 @@ impl App {
     fn start_downloads(&mut self) -> Effects {
         let started = self.queue.start_next(self.settings.parallel_downloads);
         let mut effects = vec![Effect::SaveDownloads];
-        effects.extend(started.into_iter().map(Effect::Download));
+        effects.extend(started.into_iter().map(|d| Effect::Download(Box::new(d))));
         effects
     }
 
@@ -2123,11 +2286,11 @@ impl App {
     // ---- Others ----
 
     fn on_folder_checked(&mut self, path: PathBuf, exists: bool) -> Effects {
-        let Some(Modal::AddFolder { error, .. }) = &mut self.modal else {
+        let Some(Modal::AddFolder(picker)) = &mut self.modal else {
             return vec![];
         };
         if !exists {
-            *error = Some(format!("{} n'est pas un dossier", path.display()));
+            picker.error = Some(format!("{} n'est pas un dossier", path.display()));
             return vec![];
         }
         self.modal = self.pending_downloads_modal();
@@ -2135,6 +2298,8 @@ impl App {
             self.inform("Ce dossier est déjà dans la bibliothèque");
             return vec![];
         }
+        let added = crate::format::path(&path);
+        self.inform(format!("Dossier ajouté à la bibliothèque : {added}"));
         self.settings.library_dirs.push(path);
         let mut effects = vec![Effect::SaveSettings];
         effects.extend(self.rescan());
@@ -2147,8 +2312,7 @@ impl App {
     }
 
     fn ask_quit(&mut self) -> Effects {
-        let downloading = self.queue.active() > self.queue.held();
-        if downloading || self.playing.is_some() {
+        if self.queue.going() > 0 || self.playing.is_some() {
             self.modal = Some(Modal::Quit);
             return vec![];
         }
@@ -2161,17 +2325,56 @@ impl App {
     }
 
     fn inform(&mut self, text: impl Into<String>) {
-        // Never hide an error the user has not dismissed.
-        if self.notice.as_ref().is_none_or(|n| !n.error) {
-            self.notice = Some(Notice {
-                text: text.into(),
-                error: false,
-            });
-        }
+        self.log(text.into(), false);
     }
 
     fn fail(&mut self, text: String) {
-        self.notice = Some(Notice { text, error: true });
+        self.log(text, true);
+    }
+
+    fn log(&mut self, text: String, error: bool) {
+        let before = self.journal.entries.len();
+        self.journal.add(text, error, now());
+        if let Some(Modal::Journal { selected, .. }) = &mut self.modal
+            && before > 0
+        {
+            // The same message stays selected.
+            *selected += self.journal.entries.len() - before;
+        }
+    }
+
+    fn on_journal_key(&mut self, mut selected: usize, mut scroll: usize, code: KeyCode) {
+        let before = selected;
+        match code {
+            KeyCode::Esc | KeyCode::Char('J' | 'q') => return,
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                self.journal.remove(selected);
+                scroll = 0;
+            }
+            KeyCode::Char('X') => self.journal.clear(),
+            // First, the rest of a message taller than the window.
+            KeyCode::Down | KeyCode::Char('j') if scroll < self.scroll_max => scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') if scroll > 0 => scroll -= 1,
+            _ => step(&mut selected, self.journal.entries.len(), code),
+        }
+        selected = selected.min(self.journal.entries.len().saturating_sub(1));
+        if selected != before {
+            scroll = 0;
+        }
+        self.modal = Some(Modal::Journal { selected, scroll });
+    }
+
+    fn open_journal(&mut self) {
+        self.journal.read();
+        self.modal = Some(Modal::Journal {
+            selected: 0,
+            scroll: 0,
+        });
+    }
+
+    /// Messages on screen. They wait behind the windows.
+    pub fn shows_toasts(&self) -> bool {
+        self.modal.is_none() && !self.journal.toasts.is_empty()
     }
 }
 

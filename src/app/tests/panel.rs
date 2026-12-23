@@ -116,7 +116,7 @@ fn a_folder_is_added_then_removed_without_leaving_the_settings() {
     let mut app = app();
     on(&mut app, Choice::AddFolder);
     press(&mut app, KeyCode::Enter);
-    assert!(matches!(app.modal, Some(Modal::AddFolder { .. })));
+    assert!(matches!(app.modal, Some(Modal::AddFolder(_))));
     keys(&mut app, "/films");
     press(&mut app, KeyCode::Enter);
     app.update(Msg::FolderChecked {
@@ -172,7 +172,7 @@ fn a_folder_is_removed_from_the_library_tab() {
     // No extra folder yet: informs instead of opening an empty modal.
     assert_eq!(press(&mut app, KeyCode::Char('x')), []);
     assert!(app.modal.is_none());
-    assert!(app.notice.is_some());
+    assert!(!app.journal.toasts.is_empty());
 
     app.settings.library_dirs = vec!["/films".into(), "/series".into()];
     press(&mut app, KeyCode::Char('x'));

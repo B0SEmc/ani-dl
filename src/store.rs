@@ -16,11 +16,16 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
         Err(e) => e.to_string(),
     };
     let kept = set_aside(path);
+    let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
     let outcome = match fs::rename(path, &kept) {
-        Ok(()) => format!("conservé sous {}", kept.display()),
+        Ok(()) => format!("mis de côté sous {}", name(&kept)),
         Err(e) => format!("impossible de le mettre de côté ({e})"),
     };
-    let message = format!("{} est illisible ({problem}) : {outcome}", path.display());
+    let message = format!(
+        "{} est illisible : {outcome}\nCause : {problem}\nFichier : {}",
+        name(path),
+        path.display()
+    );
     (T::default(), Some(message))
 }
 
@@ -91,7 +96,11 @@ mod tests {
             std::fs::write(&path, content).unwrap();
             let (value, warning) = load::<Vec<i32>>(&path);
             assert_eq!(value, Vec::<i32>::new());
-            assert!(warning.unwrap().contains("x.json"));
+            let warning = warning.unwrap();
+            // The details come after a short summary.
+            let (summary, details) = warning.split_once('\n').unwrap();
+            assert!(summary.starts_with("x.json est illisible : mis de côté sous x.json.corrompu"));
+            assert!(!summary.contains('/') && details.contains(path.to_str().unwrap()));
             assert!(!path.exists());
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

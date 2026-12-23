@@ -44,9 +44,9 @@ fn an_episode_to_finish_comes_first() {
     assert!(matches!(app.home_items().next(), Some(HomeItem::Resume(_))));
     for (width, height) in [(100, 30), (80, 24), (40, 12)] {
         let shown = screen(&app, width, height);
-        assert_shows(&shown, &["▸ x", "━━━━────", "12:05 / 24:10"]);
+        assert_shows(&shown, &["▸ Frieren S1E02", "12:05 / 24:10"]);
         if height > 12 {
-            assert_shows(&shown, &["Reprendre", "Frieren  0/1 vus"]);
+            assert_shows(&shown, &["━━━━────", "Reprendre", "Frieren  0/1 vus"]);
         }
     }
 }
@@ -110,11 +110,7 @@ fn what_is_drawn_can_be_clicked() {
 #[test]
 fn a_scrolled_list_is_clicked_on_the_right_line() {
     let mut app = app();
-    let anime = |n: usize| LocalAnime {
-        name: format!("Anime {n:03}"),
-        seasons: vec![],
-        added: std::time::SystemTime::UNIX_EPOCH,
-    };
+    let anime = |n: usize| super::tree::anime(&format!("Anime {n:03}"), "/videos", &[("S1", &[1])]);
     app.update(Msg::Scanned(Library {
         animes: (0..500).map(anime).collect(),
         loose: vec![],
@@ -329,11 +325,8 @@ fn the_first_window_shows_its_keys_when_small() {
 fn a_second_click_opens_the_line_in_a_long_list() {
     for y in [4, 10, 20] {
         let mut app = newcomer();
-        let anime = |n: usize| LocalAnime {
-            name: format!("Anime {n:03}"),
-            seasons: vec![],
-            added: std::time::SystemTime::UNIX_EPOCH,
-        };
+        let anime =
+            |n: usize| super::tree::anime(&format!("Anime {n:03}"), "/videos", &[("S1", &[1])]);
         app.update(Msg::Scanned(Library {
             animes: (0..500).map(anime).collect(),
             loose: vec![],
@@ -410,4 +403,51 @@ fn removing_a_folder_from_the_library_is_readable() {
             "ne supprime aucune vidéo",
         ],
     );
+}
+
+/// Line of the download being prepared, at this moment.
+fn preparing(width: u16, time: u32, awake: bool) -> String {
+    let mut app = started();
+    press(&mut app, "4");
+    app.update(Msg::Transfer {
+        id: 2,
+        transfer: Transfer::default(),
+    });
+    let motion = Motion {
+        time,
+        awake,
+        ..Motion::still()
+    };
+    let (buffer, ..) = drawn(&app, theme(motion), width, 24);
+    let row = |y| {
+        (0..width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+    };
+    let lines: Vec<String> = (0..24).map(row).collect();
+    let title = lines.iter().position(|line| line.contains("EN COURS"));
+    lines[title.expect("a running download") + 1].clone()
+}
+
+#[test]
+fn a_light_slides_along_the_bar_of_a_download_being_prepared() {
+    let all: Vec<_> = (0..40).map(|i| preparing(100, i * 100, true)).collect();
+    for line in &all {
+        // Only the light moves: a thin bar, and the same words.
+        assert!(line.contains("─ préparation…") || line.contains("━ préparation…"));
+        assert!(line.contains('━') && line.contains('─'), "{line}");
+        let bar = line.chars().filter(|c| "━─".contains(*c)).count();
+        assert_eq!(bar, 16, "{line}");
+    }
+    let lights: std::collections::BTreeSet<_> = all.iter().map(|line| line.find('━')).collect();
+    assert!(lights.len() >= 10, "{lights:?}");
+}
+
+#[test]
+fn a_preparation_is_plain_without_animations_or_room() {
+    for time in [1_000, 2_000, 9_000] {
+        assert!(preparing(100, time, false).contains("préparation…"));
+        assert!(!preparing(100, time, false).contains('━'));
+        assert!(preparing(45, time, true).contains("préparation"));
+    }
 }
