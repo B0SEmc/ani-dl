@@ -1,407 +1,143 @@
-use colored::Colorize;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use inquire::*;
-use spinners::{Spinner, Spinners};
-use std::{
-    fs,
-    io::{self, BufRead, BufReader, Write},
-    path::Path,
-    process::{Command, Stdio},
-};
-use threadpool::ThreadPool;
-
+mod app;
+mod cloudflare;
 mod config;
+mod doctor;
+mod downloads;
+mod format;
+mod library;
+mod matching;
+mod naming;
+mod player;
+mod posters;
+mod process;
+mod progress;
+mod runtime;
+mod settings;
 mod sources;
+mod store;
+#[cfg(test)]
+mod test_dir;
+#[cfg(test)]
+mod test_server;
+mod tmdb;
+mod ui;
 
-use sources::Source;
-use sources::anime_sama::AnimeSama;
+use app::Start;
+use std::io::{IsTerminal, stdin, stdout};
+use std::process::ExitCode;
 
-fn to_title_case(s: &str) -> String {
-    s.split_whitespace()
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+const USAGE: &str = "\
+ani-dl : parcourir, regarder et télécharger des animes en VF et VOSTFR
+
+Utilisation :
+  ani-dl             ouvrir l'application
+  ani-dl <titre>     chercher un anime (« ani-dl -- continue » pour le mot « continue »)
+  ani-dl continue    reprendre le dernier épisode commencé
+  ani-dl doctor      vérifier mpv, yt-dlp, la source et les réglages
+  ani-dl --help      afficher cette aide
+  ani-dl --version   afficher la version";
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Open(Start),
+    Doctor,
+    Help,
+    Version,
+    Unknown,
 }
 
-fn clear_terminal() {
-    print!("\x1B[2J\x1B[3J\x1B[H");
-    let _ = io::stdout().flush();
-}
-
-fn download(
-    anime_name: &str,
-    season: i8,
-    episodes: &[String],
-    selected_indices: Vec<usize>,
-) -> anyhow::Result<()> {
-    let anime_name_title = to_title_case(anime_name);
-    let season_dir = Path::new(&anime_name_title).join(format!("S{}", season));
-
-    if !season_dir.exists() {
-        fs::create_dir_all(&season_dir)?;
-    }
-
-    let pool = ThreadPool::new(12);
-    let m = MultiProgress::new();
-    let style = ProgressStyle::with_template(
-        "{spinner:.blue} {prefix} {bar:40.green/white} {percent:>3}% | {msg}",
-    )?
-    .progress_chars("■■■");
-
-    let anime_name = anime_name_title.clone();
-
-    for &index in &selected_indices {
-        let episode_url = episodes[index].clone();
-        let m = m.clone();
-        let style = style.clone();
-        let season_dir = season_dir.clone();
-        let anime_name = anime_name.clone();
-        let episode_num = index + 1;
-
-        pool.execute(move || {
-            let output_template = format!(
-                "{}/{} S{}E{:02}.%(ext)s",
-                season_dir.display(),
-                anime_name,
-                season,
-                episode_num
-            );
-            let pb = m.add(ProgressBar::new(100));
-            pb.set_style(style);
-            pb.set_prefix(format!("Épisode {:02}", episode_num));
-
-            let mut child = match Command::new("yt-dlp")
-                .arg("--newline")
-                .arg("--progress")
-                .arg("-o")
-                .arg(&output_template)
-                .arg(&episode_url)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => child,
-                Err(err) => {
-                    pb.abandon_with_message(format!("Erreur lancement yt-dlp: {}", err));
-                    return;
-                }
-            };
-
-            if let Some(stdout) = child.stdout.take() {
-                let reader = BufReader::new(stdout);
-
-                for line in reader.lines().map_while(Result::ok) {
-                    if !line.contains("[download]") {
-                        continue;
-                    }
-
-                    if let Some(percent) = extract_percent(&line) {
-                        pb.set_position(percent as u64);
-                    }
-
-                    if let Some(speed) = extract_speed(&line) {
-                        pb.set_message(format!("{}", speed.yellow()));
-                    }
-                }
-            }
-
-            match child.wait() {
-                Ok(status) if status.success() => {
-                    pb.finish_with_message(format!("{}", "terminé".cyan()));
-                }
-                _ => {
-                    pb.abandon_with_message(format!("{}", "échec".red()));
-                }
-            }
-        });
-    }
-
-    pool.join();
-    Ok(())
-}
-
-fn extract_percent(line: &str) -> Option<f32> {
-    let percent_pos = line.find('%')?;
-    let start = line[..percent_pos].rfind(' ')?;
-    line[start..percent_pos].trim().parse().ok()
-}
-
-fn extract_speed(line: &str) -> Option<&str> {
-    let at = line.find(" at ")? + 4;
-    let eta = line.find(" ETA ")?;
-    Some(line[at..eta].trim())
-}
-
-/// Hosts that yt-dlp can resolve natively.
-const YTDLP_HOSTS: &[&str] = &["sibnet.ru", "sendvid.com"];
-
-fn can_ytdlp_handle(url: &str) -> bool {
-    YTDLP_HOSTS.iter().any(|h| url.contains(h))
-}
-
-fn open_in_browser(url: &str) {
-    eprintln!("{}", "Ouverture dans le navigateur par défaut...".cyan());
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "start"
-    } else {
-        "xdg-open"
-    };
-    let _ = Command::new(cmd).arg(url).status();
-}
-
-fn watch(link: &str) {
-    if !can_ytdlp_handle(link) {
-        let host = link.split('/').nth(2).unwrap_or("inconnu");
-        eprintln!(
-            "{}",
-            format!(
-                "⚠ Source non supportée par yt-dlp ({}). Ouverture dans le navigateur.",
-                host
-            )
-            .yellow()
-        );
-        open_in_browser(link);
-        return;
-    }
-
-    let status = Command::new("mpv").arg(format!("ytdl://{}", link)).status();
-
-    match status {
-        Ok(s) if !s.success() => {
-            eprintln!("{}", "mpv a échoué, tentative avec yt-dlp...".yellow());
-            let yt_ok = Command::new("yt-dlp")
-                .arg("--quiet")
-                .arg("-o")
-                .arg("-")
-                .arg(link)
-                .stdout(Stdio::piped())
-                .spawn()
-                .and_then(|child| {
-                    Command::new("mpv")
-                        .arg("-")
-                        .stdin(child.stdout.unwrap())
-                        .status()
-                })
-                .map(|s| s.success())
-                .unwrap_or(false);
-
-            if !yt_ok {
-                eprintln!(
-                    "{}",
-                    "yt-dlp a aussi échoué, ouverture dans le navigateur...".yellow()
-                );
-                open_in_browser(link);
-            }
-        }
-        Err(e) => eprintln!("Erreur lancement mpv: {}", e),
-        _ => {}
+fn parse(args: &[&str]) -> Command {
+    match args {
+        [] => Command::Open(Start::Home),
+        ["--help" | "-h", ..] => Command::Help,
+        ["--version" | "-V"] => Command::Version,
+        ["doctor"] => Command::Doctor,
+        ["continue"] => Command::Open(Start::Continue),
+        ["--"] => Command::Open(Start::Home),
+        ["--", title @ ..] => Command::Open(Start::Search(title.join(" "))),
+        [option, ..] if option.starts_with('-') => Command::Unknown,
+        title => Command::Open(Start::Search(title.join(" "))),
     }
 }
 
-fn main() {
-    // Resolve a live anime-sama domain before doing anything else: the domain
-    // rotates and a hardcoded host breaks the tool whenever it moves.
-    let base_url = match config::resolve_base_url() {
-        Ok(url) => url,
-        Err(e) => {
-            eprintln!("{}", format!("{}", e).red());
-            std::process::exit(1);
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let command = parse(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let done = |ok| {
+        if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         }
     };
-
-    let source = AnimeSama::new(base_url);
-
-    'main_loop: loop {
-        // Step 1: Search
-        clear_terminal();
-        let query = match Text::new("Rechercher un anime (Échap pour quitter) :").prompt() {
-            Ok(q) if !q.trim().is_empty() => q.trim().to_string(),
-            Ok(_) => continue 'main_loop,
-            Err(InquireError::OperationInterrupted | InquireError::OperationCanceled) => {
-                break 'main_loop;
+    match command {
+        Command::Open(start) if stdin().is_terminal() && stdout().is_terminal() => {
+            let result = runtime::run(start);
+            if let Err(e) = &result {
+                eprintln!("{e:#}");
             }
-            Err(e) => panic!("{}", e),
-        };
+            done(result.is_ok())
+        }
+        Command::Open(Start::Home) | Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Open(_) => {
+            eprintln!("ani-dl a besoin d'un terminal pour s'ouvrir.");
+            ExitCode::FAILURE
+        }
+        Command::Version => {
+            println!("ani-dl {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Command::Doctor => done(doctor::run()),
+        Command::Unknown => {
+            eprintln!("Option inconnue : {}\n\n{USAGE}", args.join(" "));
+            ExitCode::from(2)
+        }
+    }
+}
 
-        let mut sp = Spinner::new(Spinners::Moon, format!("Recherche de \"{}\"...", query));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let results = match source.search(&query) {
-            Ok(r) if !r.is_empty() => {
-                sp.stop_with_symbol(" ✔️ ");
-                r
-            }
-            Ok(_) => {
-                sp.stop_with_symbol(" ❌ ");
-                println!("{}", "Aucun résultat trouvé.".yellow());
-                continue 'main_loop;
-            }
-            Err(e) => {
-                sp.stop_with_symbol(" ❌ ");
-                eprintln!("Erreur de recherche: {}", e);
-                continue 'main_loop;
-            }
-        };
+    #[test]
+    fn words_are_a_search_unless_they_are_a_command() {
+        let search = |text: &str| Command::Open(Start::Search(text.into()));
+        for (line, expected) in [
+            ("", Command::Open(Start::Home)),
+            ("frieren", search("frieren")),
+            ("fire force", search("fire force")),
+            ("continue", Command::Open(Start::Continue)),
+            ("-- continue", search("continue")),
+            ("-- -x", search("-x")),
+            ("continue naruto", search("continue naruto")),
+            ("doctor", Command::Doctor),
+            ("--help", Command::Help),
+            ("--frieren", Command::Unknown),
+        ] {
+            let args: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(parse(&args), expected, "{line}");
+        }
+    }
 
-        // Step 2: Select anime
-        clear_terminal();
-        let anime =
-            match Select::new("Sélectionnez un anime (Échap pour retour) :", results).prompt() {
-                Ok(a) => a,
-                Err(InquireError::OperationCanceled) => continue 'main_loop,
-                Err(InquireError::OperationInterrupted) => break 'main_loop,
-                Err(e) => panic!("{}", e),
-            };
-
-        // Step 3: Get seasons
-        let mut sp2 = Spinner::new(Spinners::Moon, String::from("Chargement des saisons..."));
-
-        let seasons = match source.get_seasons(&anime) {
-            Ok(s) if !s.is_empty() => {
-                sp2.stop_with_symbol(" ✔️ ");
-                s
-            }
-            Ok(_) => {
-                sp2.stop_with_symbol(" ❌ ");
-                println!("{}", "Aucune saison trouvée.".yellow());
-                continue 'main_loop;
-            }
-            Err(e) => {
-                sp2.stop_with_symbol(" ❌ ");
-                eprintln!("Erreur: {}", e);
-                continue 'main_loop;
-            }
-        };
-
-        'season_loop: loop {
-            clear_terminal();
-            let season = match Select::new(
-                "Sélectionnez la saison (Échap pour retour) :",
-                seasons.clone(),
-            )
-            .prompt()
-            {
-                Ok(s) => s,
-                Err(InquireError::OperationCanceled) => break 'season_loop,
-                Err(InquireError::OperationInterrupted) => std::process::exit(0),
-                Err(e) => panic!("{}", e),
-            };
-
-            // Step 4: Select language
-            'lang_loop: loop {
-                let lang = if season.langs.len() == 1 {
-                    season.langs[0].clone()
-                } else {
-                    clear_terminal();
-                    match Select::new("Langue (Échap pour retour) :", season.langs.clone()).prompt()
-                    {
-                        Ok(l) => l,
-                        Err(InquireError::OperationCanceled) => break 'lang_loop,
-                        Err(InquireError::OperationInterrupted) => std::process::exit(0),
-                        Err(e) => panic!("{}", e),
-                    }
-                };
-
-                // Step 5: Get episodes
-                let mut sp3 =
-                    Spinner::new(Spinners::Moon, String::from("Chargement des épisodes..."));
-
-                let episodes = match source.get_episodes(&anime, season.number, &lang) {
-                    Ok(eps) => {
-                        sp3.stop_with_symbol(" ✔️ ");
-                        eps
-                    }
-                    Err(e) => {
-                        sp3.stop_with_symbol(" ❌ ");
-                        eprintln!("Erreur: {}", e);
-                        continue 'lang_loop;
-                    }
-                };
-
-                // Step 6: Download or Watch
-                'action_loop: loop {
-                    clear_terminal();
-                    let action = match Select::new(
-                        "Télécharger ou regarder ? (Échap pour retour)",
-                        vec!["Télécharger", "Regarder"],
-                    )
-                    .prompt()
-                    {
-                        Ok(v) => v,
-                        Err(InquireError::OperationCanceled) => break 'action_loop,
-                        Err(InquireError::OperationInterrupted) => std::process::exit(0),
-                        Err(e) => panic!("{}", e),
-                    };
-
-                    if action == "Télécharger" {
-                        let mut ep_choices = vec![];
-                        for i in 1..=episodes.len() {
-                            ep_choices.push(format!("Épisode {}", i));
-                        }
-
-                        clear_terminal();
-                        let selected_eps = match MultiSelect::new(
-                            "Sélectionnez les épisodes (Espace pour choisir, Échap pour retour) :",
-                            ep_choices,
-                        )
-                        .prompt()
-                        {
-                            Ok(v) => v,
-                            Err(InquireError::OperationCanceled) => continue 'action_loop,
-                            Err(InquireError::OperationInterrupted) => std::process::exit(0),
-                            Err(e) => panic!("{}", e),
-                        };
-
-                        if selected_eps.is_empty() {
-                            println!("{}", "Aucun épisode sélectionné.".yellow());
-                            continue 'action_loop;
-                        }
-
-                        let indices: Vec<usize> = selected_eps
-                            .iter()
-                            .map(|s| s.replace("Épisode ", "").parse::<usize>().unwrap() - 1)
-                            .collect();
-
-                        if let Err(e) = download(&anime.name, season.number, &episodes, indices) {
-                            eprintln!("Erreur lors du téléchargement: {}", e);
-                        }
-                    } else {
-                        let mut episode_numbers = vec![];
-                        for i in 1..=episodes.len() {
-                            episode_numbers.push(format!("Épisode {}", i));
-                        }
-
-                        loop {
-                            clear_terminal();
-                            let ans = match Select::new(
-                                "Sélectionnez l'épisode à regarder (Échap pour retour) :",
-                                episode_numbers.clone(),
-                            )
-                            .prompt()
-                            {
-                                Ok(v) => v,
-                                Err(InquireError::OperationCanceled) => break,
-                                Err(InquireError::OperationInterrupted) => std::process::exit(0),
-                                Err(e) => panic!("{}", e),
-                            };
-
-                            let ep_idx = ans.replace("Épisode ", "").parse::<usize>().unwrap() - 1;
-                            watch(&episodes[ep_idx]);
-                        }
-                    }
-                } // 'action_loop
-
-                if season.langs.len() == 1 {
-                    break 'lang_loop;
-                }
-            } // 'lang_loop
-        } // 'season_loop
+    /// MAJOR.MINOR.PATCH, and every version says what it changes.
+    #[test]
+    fn the_version_is_semantic_and_in_the_changelog() {
+        let version = env!("CARGO_PKG_VERSION");
+        let core = version.split(['-', '+']).next().unwrap_or_default();
+        let numbers: Vec<_> = core.split('.').map(str::parse::<u32>).collect();
+        assert_eq!(numbers.len(), 3, "{version}");
+        assert!(numbers.iter().all(Result::is_ok), "{version}");
+        let changelog = include_str!("../CHANGELOG.md");
+        let latest = changelog
+            .lines()
+            .find(|line| line.starts_with("## [") && !line.contains("Unreleased"));
+        let latest = latest.unwrap_or_default();
+        assert!(latest.starts_with(&format!("## [{version}]")), "{latest}");
     }
 }

@@ -6,13 +6,15 @@
 //!
 //!   1. `ANIME_SAMA_BASE_URL` — explicit override, used as-is (no probing).
 //!   2. `ANIME_SAMA_MIRRORS` (comma/newline separated) or the user config file
-//!      `~/.config/ani-dl/mirrors.txt` — probed, first reachable wins.
-//!   3. The built-in default mirror list — probed, first reachable wins.
+//!      `~/.config/ani-dl/mirrors.txt` — probed, first working one wins.
+//!   3. The built-in default mirror list, also tried when every mirror of the
+//!      config file fails (that file may be stale).
 //!
 //! The config file is auto-created (self-documented) on first run, so users can
 //! react to a domain change by editing a text file instead of recompiling.
 
-use anyhow::{anyhow, Result};
+use crate::sources::anime_sama::check_mirror;
+use anyhow::{Result, anyhow};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -20,7 +22,7 @@ use std::time::Duration;
 
 /// Built-in fallback mirrors, tried in order when no config is provided.
 const DEFAULT_MIRRORS: &[&str] = &[
-    "https://anime-sama.to",
+    "https://anime-sama.tv",
     "https://anime-sama.xyz",
     "https://anime-sama.org",
     "https://anime-sama.fr",
@@ -32,36 +34,67 @@ const ENV_MIRRORS: &str = "ANIME_SAMA_MIRRORS";
 /// Per-mirror health-check timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The mirror to use, plus an optional message to show the user.
+pub struct Resolved {
+    pub url: String,
+    /// Mirrors that did not answer correctly.
+    pub skipped: usize,
+    pub notice: Option<String>,
+}
+
 /// Resolve a live anime-sama base URL (without trailing slash).
-pub fn resolve_base_url() -> Result<String> {
+pub fn resolve_base_url() -> Result<Resolved> {
     // 1. Explicit override wins — trust the user, skip the network probe.
     if let Ok(url) = env::var(ENV_BASE_URL) {
         let url = url.trim();
         if !url.is_empty() {
-            return Ok(normalize(url));
+            return Ok(Resolved {
+                url: normalize(url),
+                skipped: 0,
+                notice: None,
+            });
         }
     }
 
     // 2/3. Build the ordered candidate list and probe it.
-    let candidates = candidate_mirrors();
+    pick_mirror(&candidate_mirrors())
+}
 
+/// Return the first mirror that serves the catalogue, noting those skipped.
+fn pick_mirror(candidates: &[String]) -> Result<Resolved> {
     let client = reqwest::blocking::Client::builder()
         .timeout(PROBE_TIMEOUT)
         .user_agent("ani-dl")
         .build()?;
 
-    for mirror in &candidates {
-        if is_alive(&client, mirror) {
-            return Ok(mirror.clone());
+    let mut failures = Vec::new();
+    for mirror in candidates {
+        match check_mirror(&client, mirror) {
+            Ok(()) => {
+                let notice = (!failures.is_empty()).then(|| {
+                    format!(
+                        "Miroirs ignorés :\n{}\n→ {} est utilisé. Pour ne plus voir ce message, \
+                         mets-le en premier dans {}",
+                        failures.join("\n"),
+                        mirror,
+                        config_path().display()
+                    )
+                });
+                return Ok(Resolved {
+                    url: mirror.clone(),
+                    skipped: failures.len(),
+                    notice,
+                });
+            }
+            Err(e) => failures.push(format!("  - {mirror} : {e}")),
         }
     }
 
     Err(anyhow!(
-        "Aucun miroir anime-sama joignable.\n\
-         Miroirs testés : {}\n\
+        "Aucun miroir anime-sama utilisable :\n{}\n\
          → Édite {} pour ajouter/réordonner un domaine à jour,\n\
          → ou force-le : ANIME_SAMA_BASE_URL=https://nouveau-domaine ani-dl",
-        candidates.join(", "),
+        failures.join("\n"),
         config_path().display()
     ))
 }
@@ -80,7 +113,7 @@ fn candidate_mirrors() -> Vec<String> {
     if let Some(list) = read_config_mirrors()
         && !list.is_empty()
     {
-        return list;
+        return with_defaults(list);
     }
 
     // Finally the built-in defaults.
@@ -90,9 +123,11 @@ fn candidate_mirrors() -> Vec<String> {
 /// Parse mirrors separated by newlines or commas, ignoring blanks and
 /// `#` comments.
 fn parse_mirror_list(raw: &str) -> Vec<String> {
-    raw.split(['\n', ','])
+    raw.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(|line| line.split(','))
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|mirror| !mirror.is_empty())
         .map(normalize)
         .collect()
 }
@@ -112,16 +147,9 @@ fn read_config_mirrors() -> Option<Vec<String>> {
     Some(parse_mirror_list(&contents))
 }
 
-/// Path to the user mirror config: `$XDG_CONFIG_HOME/ani-dl/mirrors.txt`
-/// (falls back to `$HOME/.config/ani-dl/mirrors.txt`).
-fn config_path() -> PathBuf {
-    let base = env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".config")
-        });
-    base.join("ani-dl").join("mirrors.txt")
+/// Path to the user mirror config.
+pub fn config_path() -> PathBuf {
+    crate::settings::config_dir().join("mirrors.txt")
 }
 
 /// Self-documenting default contents for `mirrors.txt`.
@@ -143,14 +171,6 @@ fn default_config_contents() -> String {
     s
 }
 
-/// Health check: GET the root (following redirects); healthy if status < 400.
-fn is_alive(client: &reqwest::blocking::Client, url: &str) -> bool {
-    match client.get(url).send() {
-        Ok(resp) => resp.status().as_u16() < 400,
-        Err(_) => false,
-    }
-}
-
 /// Normalize a mirror: ensure an `https://` scheme, drop any trailing slash.
 fn normalize(url: &str) -> String {
     let url = url.trim().trim_end_matches('/');
@@ -158,5 +178,63 @@ fn normalize(url: &str) -> String {
         url.to_string()
     } else {
         format!("https://{}", url)
+    }
+}
+
+/// Append the built-in mirrors missing from the user's list.
+fn with_defaults(mut list: Vec<String>) -> Vec<String> {
+    for mirror in DEFAULT_MIRRORS {
+        if !list.iter().any(|m| m == mirror) {
+            list.push(mirror.to_string());
+        }
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{Response, serve};
+
+    #[test]
+    fn a_comma_in_a_comment_is_not_a_mirror() {
+        assert_eq!(
+            parse_mirror_list(&default_config_contents()),
+            DEFAULT_MIRRORS
+        );
+        assert_eq!(
+            parse_mirror_list("# a, b\nx.tv, y.tv"),
+            ["https://x.tv", "https://y.tv"]
+        );
+    }
+
+    #[test]
+    fn accepts_a_mirror_whose_search_answers() {
+        let base = serve(|req| match (req.method.as_str(), req.path.as_str()) {
+            (_, "/") | ("POST", "/template-php/defaut/fetch.php") => Response::new(200, ""),
+            _ => Response::new(404, ""),
+        });
+        assert_eq!(pick_mirror(std::slice::from_ref(&base)).unwrap().url, base);
+    }
+
+    #[test]
+    fn rejects_a_mirror_that_only_announces_a_move() {
+        let base = serve(|req| match req.path.as_str() {
+            "/transfert/" => Response::new(200, "transfert vers un autre domaine"),
+            _ => Response::redirect("/transfert/"),
+        });
+        assert!(pick_mirror(&[base]).is_err());
+    }
+
+    #[test]
+    fn stale_user_list_still_falls_back_to_builtin_mirrors() {
+        let list = with_defaults(vec![
+            "https://old.example".into(),
+            DEFAULT_MIRRORS[1].into(),
+        ]);
+        assert_eq!(list[0], "https://old.example");
+        assert_eq!(list[1], DEFAULT_MIRRORS[1]);
+        assert!(list.contains(&DEFAULT_MIRRORS[0].to_string()));
+        assert_eq!(list.len(), DEFAULT_MIRRORS.len() + 1);
     }
 }

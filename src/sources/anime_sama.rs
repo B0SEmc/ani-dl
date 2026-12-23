@@ -1,24 +1,106 @@
-use anyhow::{Context, Result};
+use crate::cloudflare::{self, CF_HELP, CfStore};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
+use reqwest::StatusCode;
+use reqwest::blocking::{Client, Response};
 use scraper::{Html, Selector};
+use std::collections::BTreeMap;
 
-use super::{AnimeResult, SeasonInfo, Source};
+use super::{AnimeResult, Episode, LangProbe, SeasonInfo, Source, host_rank};
+
+const SEARCH_PATH: &str = "/template-php/defaut/fetch.php";
+
+/// Turn an HTTP error status into an explicit error, so that an error page is
+/// never parsed as if it were the expected content.
+fn check_status(resp: Response) -> Result<String> {
+    let status = resp.status();
+    let url = resp.url().clone();
+    let headers = resp.headers().clone();
+    let body = resp.text()?;
+    if status.is_success() {
+        if cloudflare::is_blocked_body(status, &body) {
+            bail!(
+                "accès refusé par le site ({}, protection BotBlocker)\n{CF_HELP}",
+                status.as_u16()
+            );
+        }
+        return Ok(body);
+    }
+    if cloudflare::is_blocked(status, &headers, &body) {
+        bail!(
+            "accès refusé par le site ({}, protection Cloudflare)\n{CF_HELP}",
+            status.as_u16()
+        );
+    }
+    bail!("le site a répondu {status} pour {url}");
+}
+
+fn get_text(client: &Client, cf: &CfStore, url: &str) -> Result<String> {
+    let resp = cloudflare::send_with_retry(|| cf.apply(url, client.get(url)))?;
+    check_status(resp)
+}
+
+/// Query the search endpoint and return its HTML fragment. Fails if the site
+/// answers with an error or sends us elsewhere (domain moved).
+fn post_search(client: &Client, cf: &CfStore, base_url: &str, query: &str) -> Result<String> {
+    let url = reqwest::Url::parse(&format!("{base_url}{SEARCH_PATH}"))
+        .with_context(|| format!("Adresse invalide : {base_url}"))?;
+    let resp = cloudflare::send_with_retry(|| {
+        cf.apply(
+            url.as_str(),
+            client.post(url.clone()).form(&[("query", query)]),
+        )
+    })
+    .with_context(|| format!("Impossible de contacter {base_url}"))?;
+    if *resp.url() != url {
+        let redirected = resp.url().clone();
+        check_status(resp)?;
+        bail!("{base_url} redirige vers {redirected}");
+    }
+    check_status(resp)
+}
+
+/// Check that a mirror really serves the catalogue, not just any page.
+pub fn check_mirror(client: &Client, base_url: &str) -> Result<()> {
+    let cf = CfStore::read_default();
+    post_search(client, &cf, base_url, "a").map(|_| ())
+}
 
 pub struct AnimeSama {
     /// Live base URL, resolved at startup (see `crate::config`).
     base_url: String,
+    client: Client,
+    cf: CfStore,
 }
 
 impl AnimeSama {
     pub fn new(base_url: String) -> Self {
-        Self { base_url }
+        Self::with_cf(base_url, CfStore::read_default())
+    }
+
+    pub fn with_cf(base_url: String, cf: CfStore) -> Self {
+        let client = cloudflare::build_client().unwrap_or_else(|_| Client::new());
+        Self {
+            base_url,
+            client,
+            cf,
+        }
     }
 
     /// Parse panneauAnime() calls from the anime page JS to extract seasons.
     /// Format: panneauAnime("Saga 1 (East Blue)", "saison1/vostfr");
     fn parse_panneau_calls(html: &str) -> Vec<(String, String, String)> {
+        // The page documents these calls in comments: drop those, but only
+        // inside scripts since "/*" also appears in plain HTML (accept="image/*").
+        let comments = Regex::new(r"(?s:/\*.*?\*/)|(?m:^\s*//.*$)").unwrap();
+        let scripts: String = Html::parse_document(html)
+            .select(&Selector::parse("script").unwrap())
+            .map(|script| script.text().collect::<String>() + "\n")
+            .collect();
+        let scripts = comments.replace_all(&scripts, "");
+
         let re = Regex::new(r#"panneauAnime\("([^"]+)",\s*"([^"]+)/([^"]+)"\)"#).unwrap();
-        re.captures_iter(html)
+        re.captures_iter(&scripts)
             .map(|cap| {
                 (
                     cap[1].to_string(), // label
@@ -29,88 +111,49 @@ impl AnimeSama {
             .collect()
     }
 
-    /// Known hosts that yt-dlp/mpv can handle, in priority order.
-    const SUPPORTED_HOSTS: &[&str] = &["sibnet.ru", "sendvid.com"];
+    /// Parse the epsN arrays of episodes.js: one array per video host, one
+    /// position per episode.
+    ///
+    /// Each episode gets the URL of its best host. Positions left empty by
+    /// every host are skipped, without renumbering the next episodes.
+    fn parse_episodes_js(js: &str) -> Vec<Episode> {
+        let arrays = Regex::new(r"var\s+eps\d+\s*=\s*\[([^\]]*)\]").unwrap();
+        let strings = Regex::new(r#"'([^']*)'|"([^"]*)""#).unwrap();
 
-    /// Check if a URL points to a supported host.
-    fn is_supported(url: &str) -> bool {
-        Self::SUPPORTED_HOSTS.iter().any(|h| url.contains(h))
+        let mut best: BTreeMap<u32, &str> = BTreeMap::new();
+        for array in arrays.captures_iter(js) {
+            let content = array.get(1).unwrap().as_str();
+            for (number, string) in (1..).zip(strings.captures_iter(content)) {
+                let url = string.get(1).or(string.get(2)).unwrap().as_str().trim();
+                if !url.starts_with("http") {
+                    continue;
+                }
+                let rank = |url| host_rank(url).unwrap_or(usize::MAX);
+                let current = best.entry(number).or_insert(url);
+                if rank(url) < rank(current) {
+                    *current = url;
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(number, url)| Episode {
+                number,
+                url: url.into(),
+            })
+            .collect()
     }
 
-    /// Parse all epsN arrays from episodes.js, return best URL per episode.
-    /// For each episode position, picks the URL from the highest-priority
-    /// supported host across all source arrays. This handles cases where
-    /// a single source array mixes hosts (e.g. sibnet with vidmoly gaps).
-    fn parse_episodes_js(js: &str) -> Vec<String> {
-        let re = Regex::new(r#"var\s+eps(\d+)\s*=\s*\[([^\]]+)\]"#).unwrap();
-        let url_re = Regex::new(r#"['\"](https?://[^'\"]+)['\"]"#).unwrap();
-
-        let mut all_sources: Vec<Vec<String>> = Vec::new();
-
-        for cap in re.captures_iter(js) {
-            let urls: Vec<String> = url_re
-                .captures_iter(&cap[2])
-                .map(|c| c[1].to_string())
-                .collect();
-            if !urls.is_empty() {
-                all_sources.push(urls);
-            }
-        }
-
-        if all_sources.is_empty() {
-            return Vec::new();
-        }
-
-        // Find the max episode count across all sources
-        let max_eps = all_sources.iter().map(|s| s.len()).max().unwrap_or(0);
-
-        // For each episode position, pick the best URL by host priority
-        let mut best: Vec<String> = Vec::with_capacity(max_eps);
-        for i in 0..max_eps {
-            let mut picked = None;
-            // Try supported hosts in priority order
-            for host in Self::SUPPORTED_HOSTS {
-                for source in &all_sources {
-                    if let Some(url) = source.get(i) {
-                        if url.contains(host) {
-                            picked = Some(url.clone());
-                            break;
-                        }
-                    }
-                }
-                if picked.is_some() {
-                    break;
-                }
-            }
-            // Fallback: first available URL at this position, prefer supported
-            let url = picked.unwrap_or_else(|| {
-                all_sources
-                    .iter()
-                    .filter_map(|s| s.get(i))
-                    .find(|u| Self::is_supported(u))
-                    .or_else(|| all_sources.iter().filter_map(|s| s.get(i)).next())
-                    .cloned()
-                    .unwrap_or_default()
-            });
-            if !url.is_empty() {
-                best.push(url);
-            }
-        }
-
-        best
+    fn episodes_url(&self, anime: &AnimeResult, season_id: &str, lang: &str) -> String {
+        format!(
+            "{}/catalogue/{}/{season_id}/{lang}/episodes.js",
+            self.base_url, anime.slug
+        )
     }
 }
 
 impl Source for AnimeSama {
     fn search(&self, query: &str) -> Result<Vec<AnimeResult>> {
-        let url = format!("{}/template-php/defaut/fetch.php", self.base_url);
-        let body = reqwest::blocking::Client::new()
-            .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(format!("query={}", query))
-            .send()
-            .context("Impossible de contacter anime-sama.to")?
-            .text()?;
+        let body = post_search(&self.client, &self.cf, &self.base_url, query)?;
 
         let document = Html::parse_fragment(&body);
         let link_selector = Selector::parse("a.asn-search-result").unwrap();
@@ -145,130 +188,271 @@ impl Source for AnimeSama {
                 continue;
             }
 
-            let full_url = if href.starts_with("http") {
-                href
-            } else {
-                format!("{}{}", self.base_url, href)
-            };
-
-            // Ensure URL ends with /
-            let full_url = if full_url.ends_with('/') {
-                full_url
-            } else {
-                format!("{}/", full_url)
-            };
-
-            results.push(AnimeResult {
-                name,
-                slug,
-                url: full_url,
-            });
+            results.push(AnimeResult { name, slug });
         }
 
         Ok(results)
     }
 
     fn get_seasons(&self, anime: &AnimeResult) -> Result<Vec<SeasonInfo>> {
-        let body = reqwest::blocking::get(&anime.url)
-            .context("Impossible de charger la fiche anime")?
-            .text()?;
+        let body = get_text(&self.client, &self.cf, &self.page(anime, None))
+            .context("Impossible de charger la fiche")?;
 
-        let entries = Self::parse_panneau_calls(&body);
-        let client = reqwest::blocking::Client::new();
-
-        // Collect unique season paths (preserving order)
-        let mut unique_paths: Vec<String> = Vec::new();
-        for (_label, path, _lang) in &entries {
-            if !unique_paths.contains(path) {
-                unique_paths.push(path.clone());
-            }
-        }
-
-        // For each path, collect known langs + probe for additional ones
-        let all_langs = ["vostfr", "vf", "va"];
         let mut seasons: Vec<SeasonInfo> = Vec::new();
-
-        for (i, path) in unique_paths.iter().enumerate() {
-            // Start with langs found in panneauAnime
-            let mut langs: Vec<String> = entries
-                .iter()
-                .filter(|(_, p, _)| p == path)
-                .map(|(_, _, l)| l.clone())
-                .collect();
-
-            // Probe for other langs not already found
-            for lang in &all_langs {
-                if langs.contains(&lang.to_string()) {
-                    continue;
-                }
-                let probe_url = format!(
-                    "{}/catalogue/{}/{}/{}/episodes.js",
-                    self.base_url, anime.slug, path, lang
-                );
-                if let Ok(resp) = client.head(&probe_url).send() {
-                    if resp.status().is_success() {
-                        langs.push(lang.to_string());
-                    }
-                }
-            }
-
-            if !langs.is_empty() {
-                seasons.push(SeasonInfo {
-                    number: (i + 1) as i8,
-                    langs,
-                });
+        for (label, id, lang) in Self::parse_panneau_calls(&body) {
+            match seasons.iter_mut().find(|s| s.id == id) {
+                Some(season) if season.langs.contains(&lang) => {}
+                Some(season) => season.langs.push(lang),
+                None => seasons.push(SeasonInfo {
+                    id,
+                    label,
+                    langs: vec![lang],
+                }),
             }
         }
-
         Ok(seasons)
+    }
+
+    fn probe_langs(&self, anime: &AnimeResult, season: &SeasonInfo) -> Result<LangProbe> {
+        let mut probe = LangProbe {
+            langs: season.langs.clone(),
+            unverified: false,
+        };
+        for lang in ["vostfr", "vf", "va"] {
+            if probe.langs.iter().any(|l| l == lang) {
+                continue;
+            }
+            let url = self.episodes_url(anime, &season.id, lang);
+            let status =
+                cloudflare::send_with_retry(|| self.cf.apply(&url, self.client.head(&url)))?
+                    .status();
+            if status.is_success() {
+                probe.langs.push(lang.into());
+            } else if status != StatusCode::NOT_FOUND {
+                probe.unverified = true;
+            }
+        }
+        Ok(probe)
     }
 
     fn get_episodes(
         &self,
         anime: &AnimeResult,
-        season: i8,
+        season_id: &str,
         lang: &str,
-    ) -> Result<Vec<String>> {
-        // Rebuild the path from the anime page to find the right season
-        let body = reqwest::blocking::get(&anime.url)
-            .context("Impossible de charger la fiche anime")?
-            .text()?;
-
-        let entries = Self::parse_panneau_calls(&body);
-
-        // Find the matching season path
-        let mut season_paths: std::collections::BTreeMap<String, i8> =
-            std::collections::BTreeMap::new();
-        let mut counter: i8 = 1;
-        for (_label, path, _lang) in &entries {
-            season_paths.entry(path.clone()).or_insert_with(|| {
-                let n = counter;
-                counter += 1;
-                n
-            });
-        }
-
-        let season_path = season_paths
-            .iter()
-            .find(|&(_, &num)| num == season)
-            .map(|(path, _)| path.clone())
-            .context("Saison introuvable")?;
-
-        let episodes_url = format!(
-            "{}/catalogue/{}/{}/{}/episodes.js",
-            self.base_url, anime.slug, season_path, lang
-        );
-
-        let js = reqwest::blocking::get(&episodes_url)
-            .context("Impossible de charger les épisodes")?
-            .text()?;
-
+    ) -> Result<Vec<Episode>> {
+        let url = self.episodes_url(anime, season_id, lang);
+        let js =
+            get_text(&self.client, &self.cf, &url).context("Impossible de charger les épisodes")?;
         let episodes = Self::parse_episodes_js(&js);
-
         if episodes.is_empty() {
-            anyhow::bail!("Aucun épisode trouvé pour cette saison/langue");
+            bail!("Aucun épisode trouvé pour cette saison et cette langue");
         }
-
         Ok(episodes)
+    }
+
+    fn page(&self, anime: &AnimeResult, season: Option<(&str, &str)>) -> String {
+        let anime = format!("{}/catalogue/{}/", self.base_url, anime.slug);
+        match season {
+            Some((season, lang)) => format!("{anime}{season}/{lang}/"),
+            None => anime,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{Response, serve};
+
+    const HIT: &str = r#"<a href="/catalogue/test/" class="asn-search-result"><h3 class="asn-search-result-title">Test</h3></a>"#;
+
+    fn anime() -> AnimeResult {
+        AnimeResult {
+            name: "Test".into(),
+            slug: "test".into(),
+        }
+    }
+
+    fn season(langs: &[&str]) -> SeasonInfo {
+        SeasonInfo {
+            id: "saison1".into(),
+            label: "Saga 1".into(),
+            langs: langs.iter().map(|l| l.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn search_encodes_special_characters() {
+        let base = serve(|req| match req.body.as_str() {
+            "query=tom+%26+jerry+%2B" => Response::new(200, HIT),
+            _ => Response::new(200, ""),
+        });
+        let results = AnimeSama::new(base).search("tom & jerry +").unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn search_reports_http_errors() {
+        let base = serve(|_| Response::new(404, "Not Found"));
+        let err = AnimeSama::new(base).search("x").unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+    }
+
+    #[test]
+    fn search_reports_a_moved_site_instead_of_no_results() {
+        let base = serve(|req| match req.path.as_str() {
+            "/transfert/" => Response::new(200, "transfert"),
+            _ => Response::redirect("/transfert/"),
+        });
+        let err = AnimeSama::new(base).search("x").unwrap_err();
+        assert!(format!("{err:#}").contains("/transfert/"), "{err:#}");
+    }
+
+    #[test]
+    fn blocked_episodes_are_reported_as_blocked() {
+        let base = serve(|_| Response::new(403, "Attention Required! | Cloudflare"));
+        let err = AnimeSama::with_cf(base, CfStore::default())
+            .get_episodes(&anime(), "saison1", "vostfr")
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("protection Cloudflare"), "{message}");
+        assert!(message.contains("cf_clearance"), "{message}");
+    }
+
+    #[test]
+    fn botblocker_200_page_is_reported_as_blocked() {
+        let base = serve(|_| Response::new(200, "<html>globus.studio botblocker</html>"));
+        let err = AnimeSama::with_cf(base, CfStore::default())
+            .get_episodes(&anime(), "saison1", "vostfr")
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("BotBlocker"), "{message}");
+        assert!(message.contains("cf_clearance"), "{message}");
+    }
+
+    #[test]
+    fn configured_cf_clearance_is_sent_on_source_requests() {
+        let base = serve(|req| {
+            assert_eq!(req.header("cookie"), Some("cf_clearance=tok123"));
+            assert_eq!(req.header("user-agent"), Some("Browser/1.0"));
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/template-php/defaut/fetch.php") => Response::new(200, HIT),
+                ("GET", "/catalogue/test/") => Response::new(
+                    200,
+                    r#"<script>panneauAnime("Saga 1", "saison1/vostfr");</script>"#,
+                ),
+                ("HEAD", "/catalogue/test/saison1/vf/episodes.js") => Response::new(200, ""),
+                ("GET", "/catalogue/test/saison1/vostfr/episodes.js") => {
+                    Response::new(200, "var eps1 = ['https://video.sibnet.ru/1'];")
+                }
+                _ => Response::new(404, ""),
+            }
+        });
+        let mut cf = CfStore::default();
+        cf.set(&base, "cf_clearance=tok123", Some("Browser/1.0".into()));
+        let source = AnimeSama::with_cf(base, cf);
+        assert_eq!(source.search("test").unwrap().len(), 1);
+        let seasons = source.get_seasons(&anime()).unwrap();
+        assert_eq!(seasons.len(), 1);
+        let probe = source.probe_langs(&anime(), &seasons[0]).unwrap();
+        assert!(probe.langs.contains(&"vf".to_string()));
+        assert_eq!(
+            source
+                .get_episodes(&anime(), "saison1", "vostfr")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_missing_episode_does_not_shift_the_next_ones() {
+        let base = serve(|req| match req.path.as_str() {
+            "/catalogue/test/saison1/vf/episodes.js" => Response::new(
+                200,
+                "var eps1 = ['https://video.sibnet.ru/1', '', 'https://vidmoly.to/3'];\n\
+                 var eps2 = [\n'https://vidmoly.to/1',\n'',\n'https://sendvid.com/3',\n];",
+            ),
+            _ => Response::new(404, ""),
+        });
+        let episodes = AnimeSama::new(base)
+            .get_episodes(&anime(), "saison1", "vf")
+            .unwrap();
+        let expected = [
+            (1, "https://video.sibnet.ru/1"),
+            (3, "https://sendvid.com/3"),
+        ];
+        let found: Vec<_> = episodes
+            .iter()
+            .map(|e| (e.number, e.url.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn unlisted_languages_are_probed() {
+        let base = serve(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("HEAD", "/catalogue/test/saison1/vf/episodes.js") => Response::new(200, ""),
+            _ => Response::new(404, ""),
+        });
+        let probe = AnimeSama::new(base)
+            .probe_langs(&anime(), &season(&["vostfr"]))
+            .unwrap();
+        assert_eq!(
+            probe,
+            LangProbe {
+                langs: vec!["vostfr".into(), "vf".into()],
+                unverified: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_refused_probe_is_not_an_absent_language() {
+        let base = serve(|_| Response::new(403, ""));
+        let probe = AnimeSama::new(base)
+            .probe_langs(&anime(), &season(&["vostfr"]))
+            .unwrap();
+        assert_eq!(
+            probe,
+            LangProbe {
+                langs: vec!["vostfr".into()],
+                unverified: true
+            }
+        );
+    }
+
+    #[test]
+    fn commented_out_seasons_are_ignored() {
+        let html = r#"<input accept="image/*"><script>
+            /* exemple :
+               panneauAnime("nom", "saison1/vostfr"); */
+            // panneauAnime("nom", "saison2/vostfr");
+            panneauAnime("Films", "film/vostfr"); // https://example.com
+        </script>"#;
+        let calls = AnimeSama::parse_panneau_calls(html);
+        assert_eq!(calls, [("Films".into(), "film".into(), "vostfr".into())]);
+    }
+
+    #[test]
+    fn seasons_keep_their_label_and_cost_a_single_request() {
+        let base = serve(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/catalogue/test/") => Response::new(
+                200,
+                r#"<script>panneauAnime("Saga 1", "saison1/vostfr"); panneauAnime("B", "saison1/vostfr");
+                   panneauAnime("Films", "film/vf");</script>"#,
+            ),
+            // Any other request would panic the server and fail the test.
+            _ => panic!("unexpected request"),
+        });
+        let seasons = AnimeSama::new(base).get_seasons(&anime()).unwrap();
+        let films = SeasonInfo {
+            id: "film".into(),
+            label: "Films".into(),
+            langs: vec!["vf".into()],
+        };
+        assert_eq!(seasons, [season(&["vostfr"]), films]);
     }
 }
